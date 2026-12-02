@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DeepSeek Harness
+GenericName=AI coding agent
+Comment=Desktop shell for the DeepSeek Harness Web UI (dsh web)
+Comment[ru]=Настольная оболочка DeepSeek Harness (dsh web)
+Exec="@EXEC@" %U
+TryExec=@EXEC@
+Icon=dsh-desktop
+Terminal=false
+Categories=Development;
+Keywords=AI;agent;deepseek;harness;dsh;LLM;
+StartupNotify=true
+StartupWMClass=ai.deepseek.dsh.Desktop

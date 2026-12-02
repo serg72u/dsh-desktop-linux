@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Install DeepSeek Harness Desktop for the current user (default: ~/.local).
+set -euo pipefail
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${PREFIX:-$HOME/.local}"
+SKIP_CHECKS=0
+
+usage() {
+    cat <<'EOF'
+Установка DeepSeek Harness Desktop для Linux.
+
+Использование:
+  ./install.sh [--prefix DIR] [--skip-checks]
+
+  --prefix DIR    куда установить (по умолчанию ~/.local)
+  --skip-checks   не проверять python3-gi / WebKitGTK
+
+После установки приложение появляется в меню приложений,
+а команда dsh-desktop — в ~/.local/bin.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix)
+            [ $# -ge 2 ] || { echo "ошибка: --prefix требует каталог" >&2; exit 2; }
+            PREFIX="$2"
+            shift 2
+            ;;
+        --prefix=*)
+            PREFIX="${1#--prefix=}"
+            shift
+            ;;
+        --skip-checks)
+            SKIP_CHECKS=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ошибка: неизвестный параметр $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+PREFIX="${PREFIX%/}"
+if [ -z "$PREFIX" ] || [ "$PREFIX" = "/" ]; then
+    echo "ошибка: недопустимый --prefix '$PREFIX'" >&2
+    exit 2
+fi
+
+mkdir -p "$PREFIX"
+PREFIX="$(cd -- "$PREFIX" && pwd)"
+
+APP_DIR="$PREFIX/share/dsh-desktop"
+BIN_DIR="$PREFIX/bin"
+DESKTOP_DIR="$PREFIX/share/applications"
+ICON_ROOT="$PREFIX/share/icons/hicolor"
+
+echo "==> Проверка окружения"
+if [ "$SKIP_CHECKS" -eq 0 ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "ошибка: не найден python3" >&2
+        exit 1
+    fi
+    if ! python3 - <<'PY' 2>/dev/null
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.1")
+from gi.repository import Gtk, WebKit2  # noqa: F401
+PY
+    then
+        cat >&2 <<'EOF'
+ошибка: не найдены PyGObject (python3-gi) и/или WebKitGTK 4.1.
+
+Установите их штатным пакетным менеджером:
+  Ubuntu / Debian / Mint:  sudo apt install python3-gi gir1.2-webkit2-4.1
+  Fedora:                  sudo dnf install python3-gobject webkit2gtk4.1
+  Arch / Manjaro:          sudo pacman -S python-gobject webkit2gtk-4.1
+
+Затем повторите ./install.sh
+EOF
+        exit 1
+    fi
+fi
+
+echo "==> Установка файлов в $PREFIX"
+install -d "$APP_DIR/assets/icons" "$BIN_DIR" "$DESKTOP_DIR"
+install -m 644 "$HERE/dsh_desktop.py" "$APP_DIR/dsh_desktop.py"
+install -m 644 "$HERE/assets/icon.svg" "$APP_DIR/assets/icon.svg"
+for png in "$HERE"/assets/icons/*.png; do
+    install -m 644 "$png" "$APP_DIR/assets/icons/$(basename "$png")"
+done
+
+cat > "$BIN_DIR/dsh-desktop" <<EOF
+#!/bin/sh
+exec python3 "$APP_DIR/dsh_desktop.py" "\$@"
+EOF
+chmod 755 "$BIN_DIR/dsh-desktop"
+
+for size in 16 24 32 48 64 128 256 512; do
+    src="$APP_DIR/assets/icons/dsh-desktop-$size.png"
+    [ -f "$src" ] || continue
+    install -d "$ICON_ROOT/${size}x${size}/apps"
+    install -m 644 "$src" "$ICON_ROOT/${size}x${size}/apps/dsh-desktop.png"
+done
+install -d "$ICON_ROOT/scalable/apps"
+install -m 644 "$HERE/assets/icon.svg" "$ICON_ROOT/scalable/apps/dsh-desktop.svg"
+
+sed "s|@EXEC@|$BIN_DIR/dsh-desktop|g" \
+    "$HERE/packaging/ai.deepseek.dsh.Desktop.desktop" \
+    > "$DESKTOP_DIR/ai.deepseek.dsh.Desktop.desktop"
+chmod 644 "$DESKTOP_DIR/ai.deepseek.dsh.Desktop.desktop"
+
+echo "==> Обновление кэшей рабочего стола"
+command -v update-desktop-database >/dev/null 2>&1 && \
+    update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+    gtk-update-icon-cache -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+
+echo
+echo "Готово."
+echo "  Приложение:  $APP_DIR"
+echo "  Команда:     $BIN_DIR/dsh-desktop"
+echo "  Ярлык:       $DESKTOP_DIR/ai.deepseek.dsh.Desktop.desktop"
+echo
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "Внимание: $BIN_DIR отсутствует в PATH — перезайдите в сессию или добавьте его в ~/.profile." ;;
+esac
+if ! command -v dsh >/dev/null 2>&1; then
+    echo "Внимание: dsh не найден в PATH."
+    echo "  Установите CLI:  npm install -g @deepseek-ai/dsh"
+    echo "  или укажите путь: dsh-desktop --dsh /путь/к/dsh"
+fi
+echo "Запуск: меню приложений → DeepSeek Harness, либо команда dsh-desktop"
