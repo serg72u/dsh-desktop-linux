@@ -1,5 +1,7 @@
 # DeepSeek Harness Desktop для Linux
 
+[![validate](https://github.com/serg72u/dsh-desktop-linux/actions/workflows/validate.yml/badge.svg)](https://github.com/serg72u/dsh-desktop-linux/actions/workflows/validate.yml)
+
 Настольная оболочка для DeepSeek Harness: приложение само поднимает локальный
 сервер `dsh web`, дожидается адреса входа и показывает интерфейс Harness в
 отдельном окне GTK/WebKit — без вкладки браузера и без ручного запуска команд.
