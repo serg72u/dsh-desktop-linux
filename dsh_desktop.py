@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Deque, Iterable, Optional
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 import gi
 
@@ -49,7 +50,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, WebKit2
 
 APP_ID = "ai.deepseek.dsh.Desktop"
 APP_NAME = "DeepSeek Harness"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_SUMMARY = "Настольное приложение DeepSeek Harness для Linux"
 APP_URL = "https://github.com/deepseek-ai/deepseek-harness"
 
@@ -73,6 +74,14 @@ LOG_MAX_BYTES = 1_000_000
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 URL_RE = re.compile(r"dsh web:\s+(https?://\S+)")
 DSH_VERSION_RE = re.compile(r"\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?\b")
+SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?\s*$")
+
+DSH_PACKAGE = "@deepseek-ai/dsh"
+DSH_REGISTRY_LATEST_URL = "https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest"
+UPDATE_CHECK_INTERVAL_SECONDS = 6 * 60 * 60
+UPDATE_FIRST_CHECK_DELAY_SECONDS = 4
+UPDATE_RESPONSE_ID = 1
+UPDATE_CHECK_DISABLED = os.environ.get("DSH_DESKTOP_NO_UPDATE_CHECK") == "1"
 
 VERBOSE = os.environ.get("DSH_DESKTOP_VERBOSE") == "1"
 
@@ -237,6 +246,168 @@ def resolve_dsh_command(
         log(f"rejected dsh candidate {key}: {detail}")
         notes.append(f"{key} — {detail}")
     return None, notes
+
+
+def semver_key(version: str) -> Optional[tuple]:
+    """Sortable key for a semver version, with prereleases below releases."""
+    match = SEMVER_RE.match(version or "")
+    if match is None:
+        return None
+    major, minor, patch = (int(match.group(index)) for index in (1, 2, 3))
+    prerelease = match.group(4)
+    if prerelease is None:
+        pre_key: tuple = (1, ())
+    else:
+        identifiers = []
+        for part in prerelease.split("."):
+            if part.isdigit():
+                identifiers.append((0, int(part), ""))
+            else:
+                identifiers.append((1, 0, part))
+        pre_key = (0, tuple(identifiers))
+    return (major, minor, patch, pre_key)
+
+
+def is_newer_version(candidate: str, current: str) -> bool:
+    """True when candidate is a strictly newer semver than current."""
+    candidate_key = semver_key(candidate)
+    current_key = semver_key(current)
+    if candidate_key is None or current_key is None:
+        return False
+    return candidate_key > current_key
+
+
+def read_dsh_version(command: list[str]) -> Optional[str]:
+    """Return the installed dsh version, or None when it cannot be read."""
+    ok, detail = probe_dsh(command)
+    if not ok:
+        return None
+    match = DSH_VERSION_RE.search(detail)
+    return match.group(0) if match else None
+
+
+def fetch_latest_dsh_version(timeout: float = 8.0) -> tuple[Optional[str], Optional[str]]:
+    """Ask the npm registry for the latest published @deepseek-ai/dsh version."""
+    request = Request(
+        DSH_REGISTRY_LATEST_URL,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": f"dsh-desktop/{APP_VERSION}",
+        },
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.load(response)
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if not isinstance(version, str) or not DSH_VERSION_RE.search(version):
+        return None, "реестр npm вернул неожиданный ответ"
+    return version, None
+
+
+def find_tool(name: str) -> Optional[str]:
+    """Locate a command in PATH, falling back to the login shell PATH."""
+    found = shutil.which(name)
+    if found:
+        return found
+    login_path = _login_shell_path()
+    if login_path:
+        found = shutil.which(name, path=login_path)
+        if found:
+            return found
+    return None
+
+
+def npm_global_root(npm: str) -> Optional[Path]:
+    """Directory that holds the global node_modules tree of this npm."""
+    try:
+        result = subprocess.run(
+            [npm, "root", "-g"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    output = result.stdout.strip()
+    if not output:
+        return None
+    return Path(output.splitlines()[-1])
+
+
+def build_update_command(
+    command: Optional[list[str]],
+    target_version: str,
+) -> tuple[Optional[list[str]], str]:
+    """Return the argv that updates the dsh installation this app is using.
+
+    The second value is a human-readable explanation when no safe automatic
+    update is possible (custom/local install) or a required tool is missing.
+    """
+    if not command:
+        return None, "dsh не найден."
+    package = f"{DSH_PACKAGE}@{target_version}"
+    exe = Path(command[0]).expanduser()
+    try:
+        resolved = exe.resolve()
+    except OSError:
+        resolved = exe
+    parts = resolved.parts
+
+    if "_npx" in parts and "node_modules" in parts:
+        # Running npx for the target version downloads it into a fresh cache
+        # directory instead of rewriting the cache the app is running from.
+        npx = find_tool("npx")
+        if npx is None:
+            return None, "Не найден npx. Обновите вручную: npm install -g @deepseek-ai/dsh@latest"
+        return [npx, "-y", package, "--version"], ""
+
+    if ".bun" in parts:
+        bun = find_tool("bun")
+        if bun is None:
+            return None, "Не найден bun. Обновите вручную: bun add -g @deepseek-ai/dsh@latest"
+        return [bun, "add", "-g", package], ""
+
+    if ".volta" in parts:
+        volta = find_tool("volta")
+        if volta is None:
+            return None, "Не найден volta. Обновите вручную: volta install @deepseek-ai/dsh@latest"
+        return [volta, "install", package], ""
+
+    npm = find_tool("npm")
+    if npm is None:
+        return None, "Не найден npm. Обновите вручную: npm install -g @deepseek-ai/dsh@latest"
+    global_root = npm_global_root(npm)
+    if global_root is None or global_root not in resolved.parents:
+        return None, (
+            "Автоматическое обновление работает для установок из npm (глобально или через npx), "
+            f"bun и volta. Установку в {resolved} обновите вручную: "
+            "npm install -g @deepseek-ai/dsh@latest"
+        )
+    return [npm, "install", "-g", package], ""
+
+
+def find_updated_npx_command(target_version: str) -> Optional[list[str]]:
+    """Locate the npx cache copy of dsh that npx just installed."""
+    candidates = sorted(
+        Path.home().glob(".npm/_npx/*/node_modules/.bin/dsh"),
+        key=lambda path: path.stat().st_mtime if path.exists() else 0,
+        reverse=True,
+    )
+    fallback: Optional[list[str]] = None
+    for path in candidates:
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            continue
+        command = [str(path)]
+        if fallback is None:
+            fallback = command
+        if read_dsh_version(command) == target_version:
+            return command
+    return fallback
 
 
 def _child_pdeathsig() -> None:
@@ -528,6 +699,13 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self._log_tail: Deque[str] = deque(maxlen=200)
         self._loading = False
         self._snapshot_done = False
+        self._update_bar: Optional[Gtk.InfoBar] = None
+        self._update_label: Optional[Gtk.Label] = None
+        self._update_button: Optional[Gtk.Button] = None
+        self._checking_updates = False
+        self._updating = False
+        self._available_update: Optional[tuple[str, str]] = None
+        self._dismissed_update: Optional[str] = None
 
         self.set_title(APP_NAME)
         self.set_default_size(1280, 860)
@@ -571,7 +749,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
         header.pack_start(self._spinner)
 
         reload_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        reload_button.set_tooltip_text("Обновить (Ctrl+R)")
+        reload_button.set_tooltip_text("Перезагрузить страницу (Ctrl+R)")
         reload_button.connect("clicked", lambda *_: self.reload())
         header.pack_start(reload_button)
         self._reload_button = reload_button
@@ -585,6 +763,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self.set_titlebar(header)
 
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self._build_update_bar(container)
         self._progress = Gtk.ProgressBar()
         self._progress.set_no_show_all(True)
         container.pack_start(self._progress, False, False, 0)
@@ -604,6 +783,26 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self.show_all()
         self._progress.hide()
         self._stack.set_visible_child_name("loading")
+
+    def _build_update_bar(self, container: Gtk.Box) -> None:
+        bar = Gtk.InfoBar()
+        bar.set_message_type(Gtk.MessageType.INFO)
+        bar.set_show_close_button(True)
+        bar.set_revealed(False)
+
+        self._update_label = Gtk.Label()
+        self._update_label.set_line_wrap(True)
+        self._update_label.set_xalign(0.0)
+        self._update_label.set_margin_start(4)
+        self._update_label.set_margin_end(4)
+        bar.get_content_area().add(self._update_label)
+
+        self._update_button = bar.add_button("Обновить", UPDATE_RESPONSE_ID)
+        self._update_button.get_style_context().add_class("suggested-action")
+        bar.connect("response", self._on_update_bar_response)
+
+        self._update_bar = bar
+        container.pack_start(bar, False, False, 0)
 
     def _build_loading_page(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -774,6 +973,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
     # -- server lifecycle ----------------------------------------------
 
     def start(self) -> None:
+        self._schedule_update_checks()
         if self.options.attach:
             self.attach(self.options.attach)
             return
@@ -882,6 +1082,257 @@ class DesktopWindow(Gtk.ApplicationWindow):
             except OSError:
                 lines = []
         return "\n".join(lines[-40:])
+
+    # -- dsh update check ------------------------------------------------
+
+    def _schedule_update_checks(self) -> None:
+        if UPDATE_CHECK_DISABLED or self._shutting_down:
+            return
+        GLib.timeout_add_seconds(UPDATE_FIRST_CHECK_DELAY_SECONDS, self._auto_check)
+
+    def _auto_check(self) -> bool:
+        if not UPDATE_CHECK_DISABLED:
+            GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL_SECONDS, self._auto_check)
+        if not self._shutting_down and not self.options.attach:
+            self.check_updates(manual=False)
+        return False
+
+    def _post_update_check(self) -> bool:
+        self.check_updates(manual=False)
+        return False
+
+    def _on_update_bar_response(self, bar: Gtk.InfoBar, response_id: int) -> None:
+        if response_id == UPDATE_RESPONSE_ID:
+            self.start_update()
+        else:
+            bar.set_revealed(False)
+            if self._available_update:
+                self._dismissed_update = self._available_update[0]
+
+    def check_updates(self, manual: bool = False) -> None:
+        if self._shutting_down:
+            return
+        if self.options.attach:
+            if manual:
+                self._inform(
+                    "Проверка обновлений",
+                    "Приложение подключено к внешнему серверу dsh web, поэтому обновление недоступно.",
+                )
+            return
+        if self._checking_updates or self._updating:
+            if manual:
+                self._set_status("Проверка уже выполняется…")
+            return
+        command = self.app.resolve_command()
+        if command is None:
+            if manual:
+                self._inform(
+                    "Проверка обновлений",
+                    "Сначала нужно найти исполняемый файл dsh — укажите путь в меню «Указать путь к dsh…».",
+                )
+            return
+        self._checking_updates = True
+        if manual:
+            self._set_status("Проверка обновлений…")
+        threading.Thread(
+            target=self._update_check_worker,
+            args=(command, manual),
+            name="dsh-update-check",
+            daemon=True,
+        ).start()
+
+    def _update_check_worker(self, command: list[str], manual: bool) -> None:
+        current = read_dsh_version(command)
+        latest, error = fetch_latest_dsh_version()
+        GLib.idle_add(self._update_check_finished, manual, current, latest, error)
+
+    def _update_check_finished(
+        self,
+        manual: bool,
+        current: Optional[str],
+        latest: Optional[str],
+        error: Optional[str],
+    ) -> bool:
+        self._checking_updates = False
+        if self._shutting_down:
+            return False
+        if current:
+            self.app.current_dsh_version = current
+
+        update_found = bool(latest and current and is_newer_version(latest, current))
+        if update_found:
+            self._available_update = (latest, current)
+            log(f"dsh update available: {latest} (installed {current})")
+            if latest != self._dismissed_update and not self._updating:
+                self._update_label.set_text(
+                    f"Доступно обновление DeepSeek Harness {latest} (установлена версия {current})."
+                )
+                self._update_button.set_sensitive(True)
+                self._update_button.set_label("Обновить")
+                self._update_bar.set_revealed(True)
+        else:
+            self._available_update = None
+            log(
+                "dsh update check: installed "
+                f"{current or '?'}, registry {latest or '?'}"
+                + (f", error: {error}" if error else "")
+            )
+            if not self._updating:
+                self._update_bar.set_revealed(False)
+
+        if manual:
+            self._show_check_result(update_found, current, latest, error)
+        return False
+
+    def _show_check_result(
+        self,
+        update_found: bool,
+        current: Optional[str],
+        latest: Optional[str],
+        error: Optional[str],
+    ) -> None:
+        if update_found:
+            self._ask_update(latest or "", current or "")
+        elif error:
+            self._inform("Проверка обновлений", f"Не удалось проверить обновления: {error}")
+        elif not current:
+            self._inform(
+                "Проверка обновлений",
+                "Не удалось определить установленную версию DeepSeek Harness.",
+            )
+        else:
+            self._inform(
+                "Проверка обновлений",
+                f"Обновлений нет: установлена версия {current}, в реестре — {latest}.",
+            )
+
+    def _ask_update(self, latest: str, current: str) -> None:
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.NONE,
+            text="Доступно обновление DeepSeek Harness",
+        )
+        dialog.format_secondary_text(
+            f"Установлена версия {current}, доступна {latest}.\n"
+            "После обновления локальный сервер dsh web будет перезапущен."
+        )
+        dialog.add_button("Позже", Gtk.ResponseType.CANCEL)
+        update_button = dialog.add_button("Обновить", Gtk.ResponseType.OK)
+        update_button.get_style_context().add_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        if response == Gtk.ResponseType.OK:
+            self.start_update()
+
+    def _inform(self, title: str, message: str = "") -> None:
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text=title,
+        )
+        if message:
+            dialog.format_secondary_text(message)
+        dialog.run()
+        dialog.destroy()
+
+    def start_update(self) -> None:
+        if self._updating or not self._available_update:
+            return
+        latest, _current = self._available_update
+        argv, note = build_update_command(self.app.resolve_command(), latest)
+        if argv is None:
+            self._inform("Обновление вручную", note)
+            return
+        self._updating = True
+        self._update_button.set_sensitive(False)
+        self._update_button.set_label("Обновление…")
+        self._set_status(f"Обновление DeepSeek Harness до {latest}…")
+        log("update command: " + " ".join(shlex.quote(part) for part in argv))
+        threading.Thread(
+            target=self._update_worker,
+            args=(argv, latest),
+            name="dsh-update",
+            daemon=True,
+        ).start()
+
+    def _update_worker(self, argv: list[str], latest: str) -> None:
+        output = ""
+        code = 1
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+                preexec_fn=_child_pdeathsig,
+            )
+        except OSError as exc:
+            GLib.idle_add(self._update_finished, latest, 1, str(exc))
+            return
+        try:
+            output, _ = proc.communicate(timeout=1200)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                output, _ = proc.communicate(timeout=10)
+            except Exception:  # pragma: no cover - best effort on timeout
+                output = ""
+            code = 124
+            output = (output or "") + "\nОбновление прервано по таймауту (20 минут)."
+        GLib.idle_add(self._update_finished, latest, code, output or "")
+
+    def _update_finished(self, latest: str, code: int, output: str) -> bool:
+        self._updating = False
+        if self._update_button is not None:
+            self._update_button.set_sensitive(True)
+            self._update_button.set_label("Обновить")
+        if self._shutting_down:
+            return False
+        tail = "\n".join((output or "").strip().splitlines()[-25:])
+        if code != 0:
+            log(f"dsh update failed (code {code}): {tail[:600]}")
+            self._set_status("Ошибка обновления")
+            self._inform(
+                "Не удалось обновить DeepSeek Harness",
+                f"Команда завершилась с кодом {code}. Подробности — в журнале приложения."
+                + (f"\n\n{tail}" if tail else ""),
+            )
+            return False
+
+        log(f"dsh updated to {latest}")
+        previous = self.app.resolve_command()
+        self.app.current_dsh_version = latest
+        self.app.invalidate_command()
+        if previous:
+            try:
+                previous_path = Path(previous[0]).expanduser().resolve()
+            except OSError:
+                previous_path = Path(previous[0]).expanduser()
+            if "_npx" in previous_path.parts:
+                updated = find_updated_npx_command(latest)
+                if updated:
+                    self.app.adopt_command(updated)
+        self._available_update = None
+        self._dismissed_update = None
+        self._update_bar.set_revealed(False)
+        self._set_status(f"Обновлено до {latest}")
+        self._stop_server()
+        self.start_server()
+        GLib.timeout_add_seconds(8, self._post_update_check)
+        return False
 
     def reload(self) -> None:
         if self.view.get_uri() and not self.view.get_uri().startswith("file://"):
@@ -1150,6 +1601,7 @@ class DesktopApp(Gtk.Application):
         self.shutting_down = False
         self._command_cache: Optional[list[str]] = None
         self.resolution_notes: list[str] = []
+        self.current_dsh_version: Optional[str] = None
         self._menu: Optional[Gio.Menu] = None
         self._login_path: Optional[str] = None
 
@@ -1172,7 +1624,7 @@ class DesktopApp(Gtk.Application):
         if self._menu is not None:
             return self._menu
         menu = Gio.Menu()
-        menu.append("Обновить", "app.reload")
+        menu.append("Перезагрузить страницу", "app.reload")
         menu.append("Перезапустить сервер", "app.restart")
         menu.append("Открыть в браузере", "app.open-browser")
         menu.append("Скопировать адрес", "app.copy-url")
@@ -1183,6 +1635,7 @@ class DesktopApp(Gtk.Application):
         menu.append_submenu("Масштаб", zoom)
         menu.append("Инструменты разработчика", "app.devtools")
         menu.append("Указать путь к dsh…", "app.locate-dsh")
+        menu.append("Проверить обновления", "app.check-updates")
         menu.append("Журнал приложения", "app.open-log")
         menu.append("О программе", "app.about")
         menu.append("Выход", "app.quit")
@@ -1207,6 +1660,7 @@ class DesktopApp(Gtk.Application):
         add("devtools", lambda: self.window and self.window.toggle_devtools(), ["F12"])
         add("fullscreen", lambda: self.window and self.window.toggle_fullscreen(), ["F11"])
         add("locate-dsh", lambda: self.window and self.locate_dsh(self.window))
+        add("check-updates", lambda: self.window and self.window.check_updates(manual=True))
         add("open-log", lambda: self.window and self.window.open_log())
         add("about", self.show_about)
         add("quit", self._on_quit, ["<Primary>q"])
@@ -1276,6 +1730,18 @@ class DesktopApp(Gtk.Application):
             self._command_cache = command
             log("using dsh command: " + " ".join(shlex.quote(part) for part in command))
         return command
+
+    def invalidate_command(self) -> None:
+        self._command_cache = None
+
+    def adopt_command(self, command: list[str]) -> None:
+        """Use the freshly installed dsh for this run and for future launches."""
+        self._command_cache = list(command)
+        if self.options.dsh_command:
+            self.options.dsh_command = list(command)
+        if self.settings.dsh_command:
+            self.settings.dsh_command = list(command)
+            self.settings.save()
 
     def child_path(self) -> Optional[str]:
         if shutil.which("node"):
