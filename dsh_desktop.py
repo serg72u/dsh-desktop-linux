@@ -3560,7 +3560,7 @@ class DesktopApp(Gtk.Application):
             comments=tr("app_summary") + "\n\n" + tr("about_comment"),
             website=APP_URL,
             logo_icon_name="dsh-desktop",
-            license_type=Gtk.License.MIT,
+            license_type=Gtk.License.MIT_X11,
         )
         dialog.set_authors(["DeepSeek Harness Desktop contributors"])
         dialog.run()
