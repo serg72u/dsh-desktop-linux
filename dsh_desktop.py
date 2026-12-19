@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import hashlib
+import importlib
 import json
 import os
 import random
@@ -99,7 +100,7 @@ THEME_OBSERVER_JS = r"""
       var root = document.documentElement;
       if (!root || !window.webkit || !window.webkit.messageHandlers ||
           !window.webkit.messageHandlers.dshThemeSource) return;
-      var value = root.getAttribute('data-ds-theme-source');
+      var value = root.getAttribute('data-ds-theme-source') || root.getAttribute('data-ds-theme');
       if (value) window.webkit.messageHandlers.dshThemeSource.postMessage(String(value));
     } catch (e) {}
   }
@@ -108,7 +109,7 @@ THEME_OBSERVER_JS = r"""
       var root = document.documentElement;
       if (!root) return;
       var observer = new MutationObserver(report);
-      observer.observe(root, {attributes: true, attributeFilter: ['data-ds-theme-source']});
+      observer.observe(root, {attributes: true, attributeFilter: ['data-ds-theme-source', 'data-ds-theme']});
       report();
     } catch (e) {}
   }
@@ -147,6 +148,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "menu_zoom_out": "Уменьшить",
         "menu_zoom_reset": "Сбросить",
         "menu_devtools": "Инструменты разработчика",
+        "menu_settings": "Настройки…",
         "menu_manage_command": "Управление командой dsh…",
         "menu_locate_dsh": "Указать путь к dsh…",
         "menu_check_updates": "Проверить обновления",
@@ -269,6 +271,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "command_new_terminal": "Откройте новый терминал, чтобы изменения PATH вступили в силу.",
         "command_not_installed_app": "Управление командой доступно только для установленного приложения.",
         "update_channel_label": "Канал обновлений",
+        "settings_title": "Настройки",
+        "settings_tray": "Сворачивать окно в трей",
+        "settings_tray_unavailable": "Трей недоступен: не установлен AppIndicator (libayatana-appindicator3).",
+        "settings_language": "Язык интерфейса",
+        "settings_language_auto": "Авто (системный)",
+        "settings_language_ru": "Русский",
+        "settings_language_en": "English",
+        "settings_language_note": "Язык интерфейса применится после перезапуска приложения.",
+        "settings_apply": "Применить",
+        "tray_open": "Открыть",
+        "tray_quit": "Выйти",
+        "tray_unavailable_title": "Трей недоступен",
+        "ctx_undo": "Отменить",
+        "ctx_redo": "Повторить",
+        "ctx_cut": "Вырезать",
+        "ctx_copy": "Копировать",
+        "ctx_paste": "Вставить",
+        "ctx_delete": "Удалить",
+        "ctx_select_all": "Выделить всё",
         "probe_distributed_shell": "это Distributed Shell (пакет dsh), а не DeepSeek Harness",
         "probe_own_launcher": "это собственный launcher приложения",
         "update_manual_npx": "Не найден npx. Обновите вручную: npm install -g @deepseek-ai/dsh@latest",
@@ -290,6 +311,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "menu_zoom_out": "Zoom out",
         "menu_zoom_reset": "Reset zoom",
         "menu_devtools": "Developer tools",
+        "menu_settings": "Settings…",
         "menu_manage_command": "Manage dsh Command…",
         "menu_locate_dsh": "Locate dsh…",
         "menu_check_updates": "Check for updates",
@@ -412,6 +434,25 @@ STRINGS: dict[str, dict[str, str]] = {
         "command_new_terminal": "Open a new terminal for the PATH changes to take effect.",
         "command_not_installed_app": "Command management is only available for an installed application.",
         "update_channel_label": "Update channel",
+        "settings_title": "Settings",
+        "settings_tray": "Close window to tray",
+        "settings_tray_unavailable": "Tray unavailable: AppIndicator is not installed (libayatana-appindicator3).",
+        "settings_language": "Interface language",
+        "settings_language_auto": "Auto (system)",
+        "settings_language_ru": "Русский",
+        "settings_language_en": "English",
+        "settings_language_note": "The interface language will apply after the application restarts.",
+        "settings_apply": "Apply",
+        "tray_open": "Open",
+        "tray_quit": "Quit",
+        "tray_unavailable_title": "Tray unavailable",
+        "ctx_undo": "Undo",
+        "ctx_redo": "Redo",
+        "ctx_cut": "Cut",
+        "ctx_copy": "Copy",
+        "ctx_paste": "Paste",
+        "ctx_delete": "Delete",
+        "ctx_select_all": "Select all",
         "probe_distributed_shell": "this is Distributed Shell (the dsh package), not DeepSeek Harness",
         "probe_own_launcher": "this is the application's own launcher",
         "update_manual_npx": "npx was not found. Update manually: npm install -g @deepseek-ai/dsh@latest",
@@ -1294,6 +1335,7 @@ class Settings:
         }
     )
     command: dict = field(default_factory=lambda: {"directory": None})
+    close_to_tray: bool = False
     version: int = 2
     extra: dict = field(default_factory=dict)
 
@@ -1350,6 +1392,7 @@ class Settings:
             "locale",
             "updates",
             "command",
+            "close_to_tray",
             "version",
         }
         extra = {key: value for key, value in data.items() if key not in known}
@@ -1361,6 +1404,7 @@ class Settings:
             locale=locale,
             updates=updates,
             command=command_settings,
+            close_to_tray=bool(data.get("close_to_tray", False)),
             version=2,
             extra=extra,
         )
@@ -1378,6 +1422,7 @@ class Settings:
                 "locale": self.locale,
                 "updates": self.updates,
                 "command": self.command,
+                "close_to_tray": bool(self.close_to_tray),
             })
             tmp = SETTINGS_FILE.with_name(f"{SETTINGS_FILE.name}.{os.getpid()}.tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1673,6 +1718,75 @@ class DshServer(GObject.GObject):
         return False
 
 
+def load_indicator_module():
+    """Return the optional AppIndicator GI module, or None when unavailable."""
+    for name in ("AyatanaAppIndicator3", "AppIndicator3"):
+        try:
+            gi.require_version(name, "0.1")
+            return importlib.import_module(f"gi.repository.{name}")
+        except Exception:
+            continue
+    return None
+
+
+def should_hide_to_tray(close_to_tray: bool, tray_available: bool, quitting: bool) -> bool:
+    return bool(close_to_tray and tray_available and not quitting)
+
+
+class DesktopTray:
+    """Optional status icon backed by AppIndicator."""
+
+    def __init__(self, app: "DesktopApp", module) -> None:
+        self.app = app
+        self.module = module
+        self.indicator = None
+        self.menu = None
+        try:
+            category = getattr(
+                getattr(module, "IndicatorCategory", None), "APPLICATION_STATUS", 0
+            )
+            self.indicator = module.Indicator.new(APP_ID, "dsh-desktop", category)
+            self.indicator.set_title(APP_NAME)
+            if hasattr(self.indicator, "set_status"):
+                self.indicator.set_status(
+                    getattr(getattr(module, "IndicatorStatus", None), "ACTIVE", 0)
+                )
+            menu = Gtk.Menu()
+            open_item = Gtk.MenuItem(label=tr("tray_open"))
+            open_item.connect("activate", self._on_open)
+            menu.append(open_item)
+            quit_item = Gtk.MenuItem(label=tr("tray_quit"))
+            quit_item.connect("activate", self._on_quit)
+            menu.append(quit_item)
+            menu.show_all()
+            self.indicator.set_menu(menu)
+            self.menu = menu
+        except Exception as exc:
+            log(f"tray unavailable: {exc}")
+            self.dispose()
+
+    def _on_open(self, *_args) -> None:
+        self.app.focus_window()
+
+    def _on_quit(self, *_args) -> None:
+        self.app.quit_from_tray()
+
+    def dispose(self) -> None:
+        try:
+            if self.indicator is not None and hasattr(self.indicator, "set_status"):
+                self.indicator.set_status(
+                    getattr(getattr(self.module, "IndicatorStatus", None), "PASSIVE", 0)
+                )
+        except Exception:
+            pass
+        self.indicator = None
+        self.menu = None
+
+    @property
+    def active(self) -> bool:
+        return self.indicator is not None
+
+
 # --------------------------------------------------------------------------
 # main window
 # --------------------------------------------------------------------------
@@ -1712,6 +1826,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self._theme_manager = None
         self._download_timers: dict[int, int] = {}
         self._download_paths: dict[int, tuple[Path, bool]] = {}
+        self._context_actions: list = []
         self._command_busy = False
 
         self.set_title(APP_NAME)
@@ -1942,6 +2057,10 @@ class DesktopWindow(Gtk.ApplicationWindow):
         view.connect("create", self._on_create)
         view.connect("permission-request", self._on_permission_request)
         view.connect("run-file-chooser", self._on_file_chooser)
+        try:
+            view.connect("context-menu", self._on_context_menu)
+        except Exception as exc:
+            log(f"context menu unavailable: {exc}")
 
         # Downloads are announced by the WebContext, not the WebView, in WebKitGTK 4.1.
         context = WebKit2.WebContext.get_default()
@@ -2003,6 +2122,50 @@ class DesktopWindow(Gtk.ApplicationWindow):
             settings.set_property("gtk-application-prefer-dark-theme", dark)
         except Exception as exc:
             log(f"cannot apply theme source {source!r}: {exc}")
+
+    def _context_menu_item(self, label: str, command: str) -> "WebKit2.ContextMenuItem":
+        action = Gtk.Action.new(f"ctx-{command.lower()}-{len(self._context_actions)}", label, None, None)
+        action.connect("activate", lambda *_args: self.view.execute_editing_command(command))
+        self._context_actions.append(action)
+        return WebKit2.ContextMenuItem.new(action)
+
+    @staticmethod
+    def _stock_context_item(action, label: str) -> "WebKit2.ContextMenuItem":
+        return WebKit2.ContextMenuItem.new_from_stock_action_with_label(action, label)
+
+    def _on_context_menu(self, view, menu, _event, hit_test_result, *_args) -> bool:
+        try:
+            editable = bool(hit_test_result and hit_test_result.context_is_editable())
+        except Exception:
+            editable = False
+        if not editable:
+            return False
+        try:
+            menu.remove_all()
+            menu.append(self._context_menu_item(tr("ctx_undo"), "Undo"))
+            menu.append(self._context_menu_item(tr("ctx_redo"), "Redo"))
+            menu.append(WebKit2.ContextMenuItem.new_separator())
+            menu.append(
+                self._stock_context_item(WebKit2.ContextMenuAction.CUT, tr("ctx_cut"))
+            )
+            menu.append(
+                self._stock_context_item(WebKit2.ContextMenuAction.COPY, tr("ctx_copy"))
+            )
+            menu.append(
+                self._stock_context_item(WebKit2.ContextMenuAction.PASTE, tr("ctx_paste"))
+            )
+            menu.append(
+                self._stock_context_item(WebKit2.ContextMenuAction.DELETE, tr("ctx_delete"))
+            )
+            menu.append(WebKit2.ContextMenuItem.new_separator())
+            menu.append(
+                self._stock_context_item(
+                    WebKit2.ContextMenuAction.SELECT_ALL, tr("ctx_select_all")
+                )
+            )
+        except Exception as exc:
+            log(f"context menu customization failed: {exc}")
+        return False
 
 
 
@@ -2944,6 +3107,13 @@ class DesktopWindow(Gtk.ApplicationWindow):
             self._take_snapshot()
         self._cancel_update_timer()
         self._save_geometry()
+        if should_hide_to_tray(
+            bool(self.settings.close_to_tray),
+            self.app.tray_active(),
+            bool(getattr(self.app, "_quitting", False) or self._shutting_down),
+        ):
+            self.hide()
+            return True
         self._stop_server()
         return False
 
@@ -2956,8 +3126,8 @@ class DesktopWindow(Gtk.ApplicationWindow):
             GLib.timeout_add(int(self.options.quit_after * 1000), self._quit_soon)
 
     def _quit_soon(self) -> bool:
-        if self.get_realized():
-            self.close()
+        if getattr(self.app, "window", None) is not None:
+            self.app._on_quit()
         return False
 
     def _take_snapshot(self) -> bool:
@@ -3159,12 +3329,17 @@ class DesktopApp(Gtk.Application):
         self._menu: Optional[Gio.Menu] = None
         self._login_path: Optional[str] = None
         self._command_busy = False
+        self._quitting = False
+        self._tray: Optional[DesktopTray] = None
+        self._indicator_module_loaded = False
+        self._indicator_module = None
 
     # -- startup ---------------------------------------------------------
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
         self._install_actions()
+        self.update_tray()
         for signum in (signal.SIGTERM, signal.SIGINT):
             if _SIGNAL_ADD is not None:
                 _SIGNAL_ADD(GLib.PRIORITY_HIGH, signum, self._on_signal)
@@ -3172,6 +3347,7 @@ class DesktopApp(Gtk.Application):
                 GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self._on_signal)
 
     def _on_signal(self) -> bool:
+        self._quitting = True
         self.quit()
         return False
 
@@ -3189,6 +3365,7 @@ class DesktopApp(Gtk.Application):
         zoom.append(tr("menu_zoom_reset"), "app.zoom-reset")
         menu.append_submenu(tr("menu_zoom"), zoom)
         menu.append(tr("menu_devtools"), "app.devtools")
+        menu.append(tr("menu_settings"), "app.settings")
         menu.append(tr("menu_manage_command"), "app.manage-command")
         menu.append(tr("menu_locate_dsh"), "app.locate-dsh")
         menu.append(tr("menu_check_updates"), "app.check-updates")
@@ -3215,6 +3392,7 @@ class DesktopApp(Gtk.Application):
         add("zoom-reset", self._zoom_reset, ["<Primary>0"])
         add("devtools", lambda: self.window and self.window.toggle_devtools(), ["F12"])
         add("fullscreen", lambda: self.window and self.window.toggle_fullscreen(), ["F11"])
+        add("settings", self.show_settings)
         add("manage-command", self.manage_command)
         add("locate-dsh", lambda: self.window and self.locate_dsh(self.window))
         add("check-updates", lambda: self.window and self.window.check_updates(manual=True))
@@ -3274,6 +3452,9 @@ class DesktopApp(Gtk.Application):
 
     def do_shutdown(self) -> None:
         self.shutting_down = True
+        if self._tray is not None:
+            self._tray.dispose()
+            self._tray = None
         if self.window is not None:
             self.window._cancel_update_timer()
             self.window._save_geometry()
@@ -3281,10 +3462,110 @@ class DesktopApp(Gtk.Application):
         Gtk.Application.do_shutdown(self)
 
     def _on_quit(self) -> None:
+        self._quitting = True
         if self.window is not None:
             self.window.close()
         else:
             self.quit()
+
+    # -- tray and settings -----------------------------------------------
+
+    def indicator_module(self):
+        if not self._indicator_module_loaded:
+            self._indicator_module_loaded = True
+            self._indicator_module = load_indicator_module()
+            if self._indicator_module is None:
+                log("tray: AppIndicator is not available")
+        return self._indicator_module
+
+    def tray_available(self) -> bool:
+        return self.indicator_module() is not None
+
+    def tray_active(self) -> bool:
+        return bool(self._tray is not None and self._tray.active and self.settings.close_to_tray)
+
+    def update_tray(self) -> None:
+        if self.settings.close_to_tray and self.tray_available():
+            if self._tray is None or not self._tray.active:
+                self._tray = DesktopTray(self, self.indicator_module())
+                if self._tray is not None and not self._tray.active:
+                    self._tray = None
+        elif self._tray is not None:
+            self._tray.dispose()
+            self._tray = None
+
+    def focus_window(self) -> None:
+        if self.window is not None:
+            self.window.present()
+
+    def quit_from_tray(self) -> None:
+        self._on_quit()
+
+    def show_settings(self) -> None:
+        window = self.window
+        if window is None:
+            return
+        available = self.tray_available()
+        dialog = Gtk.Dialog(
+            title=tr("settings_title"),
+            transient_for=window,
+            modal=True,
+        )
+        dialog.add_buttons(
+            tr("button_cancel"),
+            Gtk.ResponseType.CANCEL,
+            tr("settings_apply"),
+            Gtk.ResponseType.OK,
+        )
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        area = dialog.get_content_area()
+        area.set_spacing(10)
+        area.set_border_width(14)
+        tray_check = Gtk.CheckButton(label=tr("settings_tray"))
+        tray_check.set_active(bool(self.settings.close_to_tray))
+        if not available:
+            tray_check.set_sensitive(bool(self.settings.close_to_tray))
+            tray_check.set_tooltip_text(tr("settings_tray_unavailable"))
+            hint = Gtk.Label(label=tr("settings_tray_unavailable"))
+            hint.set_line_wrap(True)
+            hint.set_max_width_chars(56)
+            hint.set_xalign(0)
+            hint.get_style_context().add_class("dim-label")
+            area.pack_start(tray_check, False, False, 0)
+            area.pack_start(hint, False, False, 0)
+        else:
+            area.pack_start(tray_check, False, False, 0)
+        language_label = Gtk.Label(label=tr("settings_language"))
+        language_label.set_xalign(0)
+        area.pack_start(language_label, False, False, 0)
+        combo = Gtk.ComboBoxText()
+        combo.append("auto", tr("settings_language_auto"))
+        combo.append("ru", tr("settings_language_ru"))
+        combo.append("en", tr("settings_language_en"))
+        combo.set_active_id(
+            self.settings.locale if self.settings.locale in ("auto", "ru", "en") else "auto"
+        )
+        area.pack_start(combo, False, False, 0)
+        note = Gtk.Label(label=tr("settings_language_note"))
+        note.set_line_wrap(True)
+        note.set_max_width_chars(56)
+        note.set_xalign(0)
+        note.get_style_context().add_class("dim-label")
+        area.pack_start(note, False, False, 0)
+        dialog.show_all()
+        response = dialog.run()
+        tray_selected = bool(tray_check.get_active())
+        locale_selected = combo.get_active_id() or "auto"
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return
+        if tray_selected and not available:
+            window._inform(tr("tray_unavailable_title"), tr("settings_tray_unavailable"))
+            tray_selected = False
+        self.settings.close_to_tray = tray_selected
+        self.settings.locale = locale_selected
+        self.settings.save()
+        self.update_tray()
 
     # -- zoom ------------------------------------------------------------
 

@@ -167,6 +167,14 @@ class DshEnvironmentTests(unittest.TestCase):
                 self.assertIn("0.3.0-rc.4", detail)
 
 
+class TrayPolicyTests(unittest.TestCase):
+    def test_close_only_hides_when_enabled_available_and_not_quitting(self):
+        self.assertTrue(dd.should_hide_to_tray(True, True, False))
+        self.assertFalse(dd.should_hide_to_tray(False, True, False))
+        self.assertFalse(dd.should_hide_to_tray(True, False, False))
+        self.assertFalse(dd.should_hide_to_tray(True, True, True))
+
+
 class ErrorClassificationTests(unittest.TestCase):
     def test_classification(self):
         self.assertEqual(dd.classify_update_error("check", "urlopen error timed out"), "network")
@@ -216,14 +224,20 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(settings.locale, "auto")
                 self.assertEqual(settings.updates["interval_seconds"], dd.UPDATE_DEFAULT_INTERVAL_SECONDS)
                 self.assertEqual(settings.extra["unknown_future"], {"keep": 1})
+                self.assertFalse(settings.close_to_tray)
+                settings.close_to_tray = True
+                settings.locale = "en"
                 settings.save()
                 saved = json.loads(settings_file.read_text(encoding="utf-8"))
                 self.assertEqual(saved["version"], 2)
                 self.assertEqual(saved["unknown_future"], {"keep": 1})
-                self.assertEqual(saved["locale"], "auto")
+                self.assertEqual(saved["locale"], "en")
+                self.assertTrue(saved["close_to_tray"])
                 self.assertEqual(settings_file.stat().st_mode & 0o777, 0o600)
                 again = dd.Settings.load()
                 self.assertEqual(again.extra["unknown_future"], {"keep": 1})
+                self.assertTrue(again.close_to_tray)
+                self.assertEqual(again.locale, "en")
 
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
