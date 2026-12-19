@@ -132,6 +132,7 @@ UPDATE_CHECK_DISABLED = os.environ.get("DSH_DESKTOP_NO_UPDATE_CHECK") == "1"
 VERBOSE = os.environ.get("DSH_DESKTOP_VERBOSE") == "1"
 
 CURRENT_LOCALE = "ru"
+_LOGIN_PATH_CACHE: Optional[tuple[Optional[str], list[str]]] = None
 
 STRINGS: dict[str, dict[str, str]] = {
     "ru": {
@@ -896,6 +897,9 @@ def port_is_free(port: int) -> bool:
 
 def _login_shell_path() -> Optional[str]:
     """Read PATH from a login shell, for desktop launches without nvm/volta."""
+    global _LOGIN_PATH_CACHE
+    if _LOGIN_PATH_CACHE is not None:
+        return _LOGIN_PATH_CACHE[0]
     shell = os.environ.get("SHELL") or "/bin/sh"
     try:
         result = subprocess.run(
@@ -906,9 +910,52 @@ def _login_shell_path() -> Optional[str]:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        _LOGIN_PATH_CACHE = (None, [])
         return None
     path = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+    _LOGIN_PATH_CACHE = (path or None, path.split(os.pathsep) if path else [])
     return path or None
+
+
+def dsh_environment(command: Optional[list[str]] = None) -> dict:
+    """Environment for running dsh and its launchers with a usable Node.
+
+    A GUI-launched process often inherits a PATH where /usr/bin/node is an
+    old system Node.  The dsh shim uses ``#!/usr/bin/env node``; prefer the
+    node beside the selected dsh, then login-shell directories and known nvm
+    / volta installations before the ambient PATH.
+    """
+    env = os.environ.copy()
+    entries: list[str] = []
+
+    def add(value: Optional[str]) -> None:
+        if value and value not in entries:
+            entries.append(value)
+
+    if command:
+        executable = Path(command[0]).expanduser()
+        add(str(executable.parent))
+    login_path = _login_shell_path()
+    if login_path:
+        for entry in login_path.split(os.pathsep):
+            add(entry)
+    node_bins: list[tuple[tuple[int, ...], str]] = []
+    for candidate in Path.home().glob(".nvm/versions/node/*/bin"):
+        numbers = tuple(int(part) for part in re.findall(r"\d+", candidate.parent.name))
+        node_bins.append((numbers, str(candidate)))
+    for candidate in (
+        Path.home() / ".volta" / "bin",
+        Path.home() / ".bun" / "bin",
+        Path.home() / ".asdf" / "shims",
+    ):
+        if candidate.is_dir():
+            node_bins.append(((), str(candidate)))
+    for _, directory in sorted(node_bins, reverse=True):
+        add(directory)
+    for entry in env.get("PATH", "").split(os.pathsep):
+        add(entry)
+    env["PATH"] = os.pathsep.join(entries)
+    return env
 
 
 def _which_via_login_shell(name: str) -> Optional[str]:
@@ -943,6 +990,7 @@ def probe_dsh(command: list[str]) -> tuple[bool, str]:
             text=True,
             timeout=8,
             check=False,
+            env=dsh_environment(command),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
@@ -1486,7 +1534,7 @@ class DshServer(GObject.GObject):
     def start(self) -> None:
         if self._proc is not None:
             return
-        env = os.environ.copy()
+        env = dsh_environment(self.command)
         if self.extra_path:
             env["PATH"] = self.extra_path + os.pathsep + env.get("PATH", "")
         argv = self.build_argv()
@@ -3054,6 +3102,7 @@ def exec_dsh_command(arguments: list[str]) -> int:
         for note in notes:
             print(note, file=sys.stderr)
         return 127
+    os.environ["PATH"] = dsh_environment(command)["PATH"]
     argv = [*command, *arguments]
     try:
         os.execvp(argv[0], argv)

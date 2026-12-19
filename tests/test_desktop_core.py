@@ -146,6 +146,27 @@ class ServerArgumentTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
 
 
+class DshEnvironmentTests(unittest.TestCase):
+    def test_candidate_directory_precedes_system_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "node-bin"
+            bin_dir.mkdir()
+            node = bin_dir / "node"
+            node.write_text("#!/bin/sh\necho 0.3.0-rc.4\n", encoding="utf-8")
+            node.chmod(0o755)
+            dsh = bin_dir / "dsh"
+            dsh.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+            dsh.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}), mock.patch.object(
+                dd, "_LOGIN_PATH_CACHE", (None, [])
+            ):
+                env = dd.dsh_environment([str(dsh)])
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bin_dir))
+                ok, detail = dd.probe_dsh([str(dsh)])
+                self.assertTrue(ok, detail)
+                self.assertIn("0.3.0-rc.4", detail)
+
+
 class ErrorClassificationTests(unittest.TestCase):
     def test_classification(self):
         self.assertEqual(dd.classify_update_error("check", "urlopen error timed out"), "network")
