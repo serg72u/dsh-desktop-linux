@@ -10,6 +10,7 @@ TryExec=@EXEC@
 Icon=dsh-desktop
 Terminal=false
 Categories=Development;
+MimeType=x-scheme-handler/dsh;
 Keywords=AI;agent;deepseek;harness;dsh;LLM;
 StartupNotify=true
 StartupWMClass=ai.deepseek.dsh.Desktop

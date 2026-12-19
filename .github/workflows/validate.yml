@@ -16,7 +16,7 @@ jobs:
           sudo apt-get install -y -qq desktop-file-utils python3-gi gir1.2-webkit2-4.1
 
       - name: Check Python syntax
-        run: python3 -m py_compile dsh_desktop.py tools/build-icons.py
+        run: python3 -m py_compile dsh_desktop.py dsh_command_manager.py tools/build-icons.py
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v

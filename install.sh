@@ -90,12 +90,32 @@ EOF
 fi
 
 echo "==> Установка файлов в $PREFIX"
-install -d "$APP_DIR/assets/icons" "$BIN_DIR" "$DESKTOP_DIR"
+install -d "$APP_DIR/assets/icons" "$APP_DIR/bin" "$BIN_DIR" "$DESKTOP_DIR"
 install -m 644 "$HERE/dsh_desktop.py" "$APP_DIR/dsh_desktop.py"
+install -m 644 "$HERE/dsh_command_manager.py" "$APP_DIR/dsh_command_manager.py"
 install -m 644 "$HERE/assets/icon.svg" "$APP_DIR/assets/icon.svg"
 for png in "$HERE"/assets/icons/*.png; do
     install -m 644 "$png" "$APP_DIR/assets/icons/$(basename "$png")"
 done
+
+PYTHON3="$(command -v python3 || true)"
+cat > "$APP_DIR/bin/dsh" <<EOF
+#!/bin/sh
+# Managed by DSH Desktop: run the dsh selected by the desktop settings.
+set -e
+launcher=\$0
+while [ -L "\$launcher" ]; do
+  directory=\$(CDPATH= cd -- "\$(dirname -- "\$launcher")" && pwd -P)
+  target=\$(readlink "\$launcher")
+  case "\$target" in
+    /*) launcher=\$target ;;
+    *) launcher=\$directory/\$target ;;
+  esac
+done
+app_dir=\$(CDPATH= cd -- "\$(dirname -- "\$launcher")/.." && pwd -P)
+exec "${PYTHON3:-python3}" "\$app_dir/dsh_desktop.py" --exec-dsh "\$@"
+EOF
+chmod 755 "$APP_DIR/bin/dsh"
 
 cat > "$BIN_DIR/dsh-desktop" <<EOF
 #!/bin/sh

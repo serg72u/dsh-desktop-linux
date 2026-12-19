@@ -22,21 +22,25 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import json
 import os
+import random
 import re
 import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Deque, Iterable, Optional
+from typing import Callable, Deque, Iterable, Optional
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -48,9 +52,11 @@ gi.require_version("WebKit2", "4.1")
 
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, WebKit2
 
+import dsh_command_manager as cmdman
+
 APP_ID = "ai.deepseek.dsh.Desktop"
 APP_NAME = "DeepSeek Harness"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_SUMMARY = "Настольное приложение DeepSeek Harness для Linux"
 APP_URL = "https://github.com/deepseek-ai/deepseek-harness"
 
@@ -69,23 +75,596 @@ STATE_DIR = _xdg_dir("XDG_STATE_HOME", Path.home() / ".local" / "state") / "dsh-
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 STATE_FILE = STATE_DIR / "state.json"
 LOG_FILE = STATE_DIR / "app.log"
+CRASH_DIR = STATE_DIR / "crash"
+UPDATE_JOURNAL_FILE = STATE_DIR / "updates.jsonl"
 LOG_MAX_BYTES = 1_000_000
+CRASH_KEEP = 20
+CRASH_TAIL_BYTES = 16 * 1024
+UPDATE_JOURNAL_MAX_BYTES = 1_000_000
+SAFE_PROFILE = "dsh-desktop-safe"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 URL_RE = re.compile(r"dsh web:\s+(https?://\S+)")
 DSH_VERSION_RE = re.compile(r"\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?\b")
 SEMVER_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?\s*$")
+SENSITIVE_QUERY_RE = re.compile(
+    r"(?i)([?&](?:token|access_token|api_key|apikey|secret|password|auth)=)[^&#\s\"']+"
+)
+EADDRINUSE_RE = re.compile(r"EADDRINUSE|address already in use|listen EADDRINUSE", re.IGNORECASE)
+
+THEME_OBSERVER_JS = r"""
+(function () {
+  function report() {
+    try {
+      var root = document.documentElement;
+      if (!root || !window.webkit || !window.webkit.messageHandlers ||
+          !window.webkit.messageHandlers.dshThemeSource) return;
+      var value = root.getAttribute('data-ds-theme-source');
+      if (value) window.webkit.messageHandlers.dshThemeSource.postMessage(String(value));
+    } catch (e) {}
+  }
+  function install() {
+    try {
+      var root = document.documentElement;
+      if (!root) return;
+      var observer = new MutationObserver(report);
+      observer.observe(root, {attributes: true, attributeFilter: ['data-ds-theme-source']});
+      report();
+    } catch (e) {}
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', install, {once: true});
+  } else {
+    install();
+  }
+})();
+"""
 
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_REGISTRY_LATEST_URL = "https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest"
-UPDATE_CHECK_INTERVAL_SECONDS = 6 * 60 * 60
 UPDATE_FIRST_CHECK_DELAY_SECONDS = 4
+UPDATE_DEFAULT_INTERVAL_SECONDS = 6 * 60 * 60
+UPDATE_DEFAULT_MAX_BACKOFF_SECONDS = 24 * 60 * 60
+UPDATE_DEFAULT_JITTER = 0.2
 UPDATE_RESPONSE_ID = 1
 UPDATE_CHECK_DISABLED = os.environ.get("DSH_DESKTOP_NO_UPDATE_CHECK") == "1"
 
 VERBOSE = os.environ.get("DSH_DESKTOP_VERBOSE") == "1"
 
+CURRENT_LOCALE = "ru"
+
+STRINGS: dict[str, dict[str, str]] = {
+    "ru": {
+        "app_summary": "Настольное приложение DeepSeek Harness для Linux",
+        "app_about_comment": "Запускает локальный сервер dsh web и показывает его интерфейс.",
+        "menu_reload": "Перезагрузить страницу",
+        "menu_restart": "Перезапустить сервер",
+        "menu_open_browser": "Открыть в браузере",
+        "menu_copy_url": "Скопировать адрес",
+        "menu_zoom": "Масштаб",
+        "menu_zoom_in": "Увеличить",
+        "menu_zoom_out": "Уменьшить",
+        "menu_zoom_reset": "Сбросить",
+        "menu_devtools": "Инструменты разработчика",
+        "menu_manage_command": "Управление командой dsh…",
+        "menu_locate_dsh": "Указать путь к dsh…",
+        "menu_check_updates": "Проверить обновления",
+        "menu_open_log": "Журнал приложения",
+        "menu_about": "О программе",
+        "menu_quit": "Выход",
+        "tooltip_reload": "Перезагрузить страницу (Ctrl+R)",
+        "tooltip_menu": "Меню приложения",
+        "loading_title": "Запуск DeepSeek Harness…",
+        "loading_server": "Поднимаем локальный сервер dsh web.\nПервый запуск может занять до минуты.",
+        "loading_server_fallback": "Поднимаем локальный сервер dsh web.\nПорт {port} занят — используется случайный порт, локальные данные страницы будут привязаны к новому адресу.",
+        "loading_attach": "Подключаемся к внешнему серверу dsh web.",
+        "loading_safe_mode": "Запускаем DeepSeek Harness с чистым профилем (безопасный режим).",
+        "error_title_default": "Ошибка",
+        "button_retry": "Повторить",
+        "button_locate": "Указать путь к dsh…",
+        "button_open_log": "Открыть журнал",
+        "button_copy_details": "Скопировать детали",
+        "button_open_report": "Открыть отчёт",
+        "button_safe_mode": "Запустить с чистым профилем",
+        "button_close": "Закрыть",
+        "button_cancel": "Отмена",
+        "button_later": "Позже",
+        "button_update": "Обновить",
+        "button_ok": "ОК",
+        "button_save": "Сохранить",
+        "button_open": "Открыть",
+        "button_choose": "Выбрать",
+        "button_continue": "Продолжить",
+        "button_install": "Установить",
+        "button_repair": "Исправить",
+        "button_remove": "Удалить",
+        "status_connecting": "Подключение…",
+        "status_starting_server": "Запуск сервера…",
+        "status_loading_ui": "Загрузка интерфейса…",
+        "status_ready": "Готово",
+        "status_dsh_not_found": "dsh не найден",
+        "status_start_failed": "Ошибка запуска",
+        "status_server_stopped": "Сервер остановлен",
+        "status_checking": "Проверка обновлений…",
+        "status_check_in_progress": "Проверка уже выполняется…",
+        "status_updating": "Обновление DeepSeek Harness до {version}…",
+        "status_updated": "Обновлено до {version}",
+        "status_update_failed": "Ошибка обновления",
+        "status_load_failed": "Ошибка загрузки",
+        "status_webkit_crashed": "Сбой WebKit",
+        "status_address_copied": "Адрес скопирован",
+        "status_safe_mode": "Безопасный режим",
+        "status_details_copied": "Детали скопированы",
+        "safe_mode_badge": "безопасный режим",
+        "update_bar_text": "Доступно обновление DeepSeek Harness {latest} (установлена версия {current}).",
+        "update_button_busy": "Обновление…",
+        "update_check_title": "Проверка обновлений",
+        "update_check_no_update": "Обновлений нет: установлена версия {current}, в реестре — {latest}.",
+        "update_check_failed": "Не удалось проверить обновления: {error}",
+        "update_check_no_version": "Не удалось определить установленную версию DeepSeek Harness.",
+        "update_check_attach": "Приложение подключено к внешнему серверу dsh web, поэтому обновление недоступно.",
+        "update_check_no_dsh": "Сначала нужно найти исполняемый файл dsh — укажите путь в меню «Указать путь к dsh…».",
+        "update_available_title": "Доступно обновление DeepSeek Harness",
+        "update_available_text": "Установлена версия {current}, доступна {latest}.\nПосле обновления локальный сервер dsh web будет перезапущен.",
+        "update_command_label": "Команда обновления:",
+        "update_manual_title": "Обновление вручную",
+        "update_failed_title": "Не удалось обновить DeepSeek Harness",
+        "update_failed_text": "Команда завершилась с кодом {code}. Подробности — в журнале приложения.",
+        "update_version_mismatch": "После обновления установленная версия — {actual}, ожидалась {expected}.",
+        "update_timeout": "Обновление прервано по таймауту (20 минут).",
+        "err_network": "Ошибка сети при обновлении.",
+        "err_space": "Недостаточно места на диске для обновления.",
+        "err_permission": "Нет прав на изменение установленного dsh.",
+        "err_busy": "Ресурс занят другим процессом; повторите позже.",
+        "err_missing_command": "Не найдена команда для обновления.",
+        "err_version_mismatch": "После обновления версия dsh не совпала с целевой.",
+        "err_unknown": "Неизвестная ошибка обновления.",
+        "error_missing_dsh_title": "Не найден dsh от DeepSeek Harness",
+        "error_missing_dsh_message": "Установите CLI командой npm install -g @deepseek-ai/dsh или укажите путь к нему вручную.",
+        "error_start_title": "Не удалось запустить DeepSeek Harness",
+        "error_exit_after_ready": "Сервер неожиданно остановился",
+        "error_exit_after_ready_message": "Процесс dsh web завершился с кодом {code}. Перезапустите сервер, чтобы продолжить.",
+        "error_exited_before_ready": "Сервер dsh web завершился с кодом {code} до готовности.",
+        "error_timeout": "Сервер dsh web не сообщил адрес за 180 секунд.",
+        "error_bad_url": "Сервер вернул недопустимый адрес. Разрешён только loopback-адрес http://127.0.0.1, localhost или [::1].",
+        "error_port_busy_title": "Порт уже используется",
+        "error_port_busy_message": "Другой экземпляр dsh уже запущен (EADDRINUSE). Закройте его или используйте --attach с адресом запущенного сервера.",
+        "error_load_title": "Не удалось открыть страницу",
+        "error_load_message": "Адрес: {uri}\n{detail}\n\nЕсли сервер уже остановлен, нажмите «Повторить».",
+        "error_web_process_title": "Процесс отображения аварийно завершился",
+        "error_web_process_message": "WebKit перестал отвечать. Сервер dsh web продолжает работать — нажмите «Повторить», чтобы открыть интерфейс заново.",
+        "error_unknown_title": "Ошибка",
+        "error_spawn_failed": "Не удалось запустить «{command}»: {error}",
+        "file_chooser_title": "Выберите файлы",
+        "download_title": "Сохранить файл",
+        "download_symlink_error": "Нельзя сохранить файл поверх символической ссылки. Выберите другое имя.",
+        "about_comment": "Запускает локальный сервер dsh web и показывает его интерфейс.",
+        "about_website": "GitHub",
+        "command_dialog_title": "Управление командой dsh",
+        "command_status_installed": "Команда dsh установлена приложением.",
+        "command_status_broken": "Ссылка команды dsh повреждена или ведёт на недоступный launcher.",
+        "command_status_not_installed": "Команда dsh не установлена приложением.",
+        "command_location": "Путь команды: {path}",
+        "command_launcher": "Launcher: {path}",
+        "command_selected": "Текущая команда dsh в PATH: {path}",
+        "command_shadowed": "В PATH есть другая команда dsh — она может перекрывать нашу.",
+        "command_selection_unknown": "Не удалось надёжно определить команду dsh в PATH.",
+        "command_switch_title": "Другая команда dsh уже используется",
+        "command_switch_message": "{selected}\n\nПродолжить установку нашей команды? Прежняя запись будет сохранена как резервная копия.",
+        "command_preserve": "Прежняя команда будет сохранена как резервная копия.",
+        "command_no_selection": "Другая команда dsh не найдена в PATH.",
+        "command_installed": "Команда установлена. Откройте новый терминал, чтобы изменения PATH вступили в силу.",
+        "command_removed": "Команда удалена.",
+        "command_restored": "Прежняя команда восстановлена.",
+        "command_kept": "Прежняя команда сохранена в резервной копии.",
+        "command_backup_kept": "Резервная копия прежней команды: {path}",
+        "command_shadowed_after": "Команда в PATH всё ещё перекрывается: {path}",
+        "command_failed": "Не удалось изменить команду dsh.",
+        "command_stale": "Команда dsh изменилась после подтверждения. Повторите операцию.",
+        "command_ownership": "Файл принадлежит другой программе или повреждён.",
+        "command_busy": "Другая операция с командой уже выполняется.",
+        "command_error": "Ошибка управления командой: {error}",
+        "command_launcher_unavailable": "launcher приложения недоступен",
+        "command_new_terminal": "Откройте новый терминал, чтобы изменения PATH вступили в силу.",
+        "command_not_installed_app": "Управление командой доступно только для установленного приложения.",
+        "update_channel_label": "Канал обновлений",
+        "probe_distributed_shell": "это Distributed Shell (пакет dsh), а не DeepSeek Harness",
+        "probe_own_launcher": "это собственный launcher приложения",
+        "update_manual_npx": "Не найден npx. Обновите вручную: npm install -g @deepseek-ai/dsh@latest",
+        "update_manual_bun": "Не найден bun. Обновите вручную: bun add -g @deepseek-ai/dsh@latest",
+        "update_manual_volta": "Не найден volta. Обновите вручную: volta install @deepseek-ai/dsh@latest",
+        "update_manual_npm": "Не найден npm. Обновите вручную: npm install -g @deepseek-ai/dsh@latest",
+        "update_manual_custom": "Автоматическое обновление работает для установок из npm (глобально или через npx), bun и volta. Установку в {path} обновите вручную: npm install -g @deepseek-ai/dsh@latest",
+        "update_no_dsh": "dsh не найден.",
+    },
+    "en": {
+        "app_summary": "DeepSeek Harness desktop application for Linux",
+        "app_about_comment": "Starts a local dsh web server and shows its interface.",
+        "menu_reload": "Reload page",
+        "menu_restart": "Restart server",
+        "menu_open_browser": "Open in browser",
+        "menu_copy_url": "Copy address",
+        "menu_zoom": "Zoom",
+        "menu_zoom_in": "Zoom in",
+        "menu_zoom_out": "Zoom out",
+        "menu_zoom_reset": "Reset zoom",
+        "menu_devtools": "Developer tools",
+        "menu_manage_command": "Manage dsh Command…",
+        "menu_locate_dsh": "Locate dsh…",
+        "menu_check_updates": "Check for updates",
+        "menu_open_log": "Application log",
+        "menu_about": "About",
+        "menu_quit": "Quit",
+        "tooltip_reload": "Reload page (Ctrl+R)",
+        "tooltip_menu": "Application menu",
+        "loading_title": "Starting DeepSeek Harness…",
+        "loading_server": "Starting the local dsh web server.\nThe first launch may take up to a minute.",
+        "loading_server_fallback": "Starting the local dsh web server.\nPort {port} is busy, so a random port is used; page data will be bound to the new address.",
+        "loading_attach": "Connecting to an external dsh web server.",
+        "loading_safe_mode": "Starting DeepSeek Harness with a clean profile (safe mode).",
+        "error_title_default": "Error",
+        "button_retry": "Retry",
+        "button_locate": "Locate dsh…",
+        "button_open_log": "Open log",
+        "button_copy_details": "Copy details",
+        "button_open_report": "Open report",
+        "button_safe_mode": "Start with a clean profile",
+        "button_close": "Close",
+        "button_cancel": "Cancel",
+        "button_later": "Later",
+        "button_update": "Update",
+        "button_ok": "OK",
+        "button_save": "Save",
+        "button_open": "Open",
+        "button_choose": "Choose",
+        "button_continue": "Continue",
+        "button_install": "Install",
+        "button_repair": "Repair",
+        "button_remove": "Remove",
+        "status_connecting": "Connecting…",
+        "status_starting_server": "Starting server…",
+        "status_loading_ui": "Loading interface…",
+        "status_ready": "Ready",
+        "status_dsh_not_found": "dsh not found",
+        "status_start_failed": "Startup failed",
+        "status_server_stopped": "Server stopped",
+        "status_checking": "Checking for updates…",
+        "status_check_in_progress": "A check is already running…",
+        "status_updating": "Updating DeepSeek Harness to {version}…",
+        "status_updated": "Updated to {version}",
+        "status_update_failed": "Update failed",
+        "status_load_failed": "Load failed",
+        "status_webkit_crashed": "WebKit crashed",
+        "status_address_copied": "Address copied",
+        "status_safe_mode": "Safe mode",
+        "status_details_copied": "Details copied",
+        "safe_mode_badge": "safe mode",
+        "update_bar_text": "DeepSeek Harness {latest} is available (installed: {current}).",
+        "update_button_busy": "Updating…",
+        "update_check_title": "Check for updates",
+        "update_check_no_update": "Up to date: installed {current}, registry {latest}.",
+        "update_check_failed": "Could not check for updates: {error}",
+        "update_check_no_version": "Could not determine the installed DeepSeek Harness version.",
+        "update_check_attach": "The application is connected to an external dsh web server, so updating is unavailable.",
+        "update_check_no_dsh": "Find the dsh executable first — use the «Locate dsh…» menu item.",
+        "update_available_title": "DeepSeek Harness update available",
+        "update_available_text": "Installed {current}, available {latest}.\nThe local dsh web server will be restarted after the update.",
+        "update_command_label": "Update command:",
+        "update_manual_title": "Manual update",
+        "update_failed_title": "Could not update DeepSeek Harness",
+        "update_failed_text": "The command exited with code {code}. See the application log for details.",
+        "update_version_mismatch": "After the update the installed version is {actual}, expected {expected}.",
+        "update_timeout": "The update timed out (20 minutes).",
+        "err_network": "Network error while updating.",
+        "err_space": "Not enough disk space for the update.",
+        "err_permission": "Permission denied while updating the installed dsh.",
+        "err_busy": "The resource is busy in another process; try again later.",
+        "err_missing_command": "The update command was not found.",
+        "err_version_mismatch": "The installed dsh version did not match the target after updating.",
+        "err_unknown": "Unknown update error.",
+        "error_missing_dsh_title": "DeepSeek Harness dsh not found",
+        "error_missing_dsh_message": "Install the CLI with npm install -g @deepseek-ai/dsh or point to it manually.",
+        "error_start_title": "Could not start DeepSeek Harness",
+        "error_exit_after_ready": "The server stopped unexpectedly",
+        "error_exit_after_ready_message": "The dsh web process exited with code {code}. Restart the server to continue.",
+        "error_exited_before_ready": "The dsh web server exited with code {code} before becoming ready.",
+        "error_timeout": "The dsh web server did not report an address within 180 seconds.",
+        "error_bad_url": "The server returned an invalid address. Only the loopback address http://127.0.0.1, localhost or [::1] is allowed.",
+        "error_port_busy_title": "Port already in use",
+        "error_port_busy_message": "Another dsh instance is already running (EADDRINUSE). Close it or use --attach with the running server address.",
+        "error_load_title": "Could not open the page",
+        "error_load_message": "Address: {uri}\n{detail}\n\nIf the server has already stopped, click «Retry».",
+        "error_web_process_title": "Web content process crashed",
+        "error_web_process_message": "WebKit stopped responding. The dsh web server is still running — click «Retry» to reopen the interface.",
+        "error_unknown_title": "Error",
+        "error_spawn_failed": "Could not start «{command}»: {error}",
+        "file_chooser_title": "Choose files",
+        "download_title": "Save file",
+        "download_symlink_error": "A file cannot be saved over a symbolic link. Choose another name.",
+        "about_comment": "Starts a local dsh web server and shows its interface.",
+        "about_website": "GitHub",
+        "command_dialog_title": "Manage dsh Command",
+        "command_status_installed": "The dsh command is installed by this application.",
+        "command_status_broken": "The dsh command link is broken or points to an unavailable launcher.",
+        "command_status_not_installed": "The dsh command is not installed by this application.",
+        "command_location": "Command path: {path}",
+        "command_launcher": "Launcher: {path}",
+        "command_selected": "Current dsh command in PATH: {path}",
+        "command_shadowed": "Another dsh command is in PATH and may shadow ours.",
+        "command_selection_unknown": "Could not reliably determine the dsh command in PATH.",
+        "command_switch_title": "Another dsh command is already in use",
+        "command_switch_message": "{selected}\n\nInstall our command anyway? The previous entry will be kept as a backup.",
+        "command_preserve": "The previous command will be kept as a backup.",
+        "command_no_selection": "No other dsh command was found in PATH.",
+        "command_installed": "Command installed. Open a new terminal for the PATH changes to take effect.",
+        "command_removed": "Command removed.",
+        "command_restored": "The previous command was restored.",
+        "command_kept": "The previous command was kept as a backup.",
+        "command_backup_kept": "Previous command backup: {path}",
+        "command_shadowed_after": "The command in PATH is still shadowed: {path}",
+        "command_failed": "Could not change the dsh command.",
+        "command_stale": "The dsh command changed after confirmation. Repeat the operation.",
+        "command_ownership": "The file belongs to another program or is damaged.",
+        "command_busy": "Another command operation is already running.",
+        "command_error": "Command management error: {error}",
+        "command_launcher_unavailable": "the application launcher is unavailable",
+        "command_new_terminal": "Open a new terminal for the PATH changes to take effect.",
+        "command_not_installed_app": "Command management is only available for an installed application.",
+        "update_channel_label": "Update channel",
+        "probe_distributed_shell": "this is Distributed Shell (the dsh package), not DeepSeek Harness",
+        "probe_own_launcher": "this is the application's own launcher",
+        "update_manual_npx": "npx was not found. Update manually: npm install -g @deepseek-ai/dsh@latest",
+        "update_manual_bun": "bun was not found. Update manually: bun add -g @deepseek-ai/dsh@latest",
+        "update_manual_volta": "volta was not found. Update manually: volta install @deepseek-ai/dsh@latest",
+        "update_manual_npm": "npm was not found. Update manually: npm install -g @deepseek-ai/dsh@latest",
+        "update_manual_custom": "Automatic updates support npm (global or npx), bun and volta installations. Update {path} manually: npm install -g @deepseek-ai/dsh@latest",
+        "update_no_dsh": "dsh was not found.",
+    },
+}
+
+
+def redact_sensitive(text: str) -> str:
+    """Hide credentials in query strings before they reach logs or the UI."""
+    if not text:
+        return ""
+    return SENSITIVE_QUERY_RE.sub(r"\1***", text)
+
+
+def detect_system_locale(env: Optional[dict] = None) -> str:
+    env = os.environ if env is None else env
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        value = env.get(name) or ""
+        for part in value.split(":"):
+            normalized = part.split(".")[0].split("@")[0].lower()
+            if normalized.startswith("ru"):
+                return "ru"
+            if normalized.startswith("en"):
+                return "en"
+    return "en"
+
+
+def resolve_locale(value: Optional[str]) -> str:
+    if value in ("ru", "en"):
+        return value
+    return detect_system_locale()
+
+
+def set_locale(value: Optional[str]) -> str:
+    global CURRENT_LOCALE
+    CURRENT_LOCALE = resolve_locale(value)
+    return CURRENT_LOCALE
+
+
+def tr(key: str, **values: object) -> str:
+    table = STRINGS.get(CURRENT_LOCALE) or STRINGS["en"]
+    template = table.get(key) or STRINGS["en"].get(key) or key
+    try:
+        return template.format(**values) if values else template
+    except (KeyError, ValueError):
+        return template
+
+
+def validate_ready_url(url: str) -> Optional[str]:
+    """Return the URL when it is a plain loopback HTTP(S) launch URL."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    return url
+
+
+def sanitize_filename(name: str) -> str:
+    """Keep only a safe basename for a downloaded file."""
+    value = (name or "").replace("\\", "/")
+    value = value.rsplit("/", 1)[-1]
+    value = "".join(ch for ch in value if ch >= " " and ch != "\x7f")
+    value = value.strip(" .")
+    if not value:
+        return "download"
+    if len(value.encode("utf-8")) > 240:
+        encoded = value.encode("utf-8")[:240]
+        value = encoded.decode("utf-8", "ignore")
+    return value or "download"
+
+
+def next_update_delay(
+    previous_base: float,
+    failed: bool,
+    config: dict,
+    rng: Optional[Callable[[], float]] = None,
+) -> tuple[float, int]:
+    """Return the next backoff base and a jittered delay in whole seconds."""
+    interval = max(1.0, float(config.get("interval_seconds", UPDATE_DEFAULT_INTERVAL_SECONDS)))
+    max_backoff = max(interval, float(config.get("max_backoff_seconds", UPDATE_DEFAULT_MAX_BACKOFF_SECONDS)))
+    jitter = max(0.0, min(1.0, float(config.get("jitter", UPDATE_DEFAULT_JITTER))))
+    base = min(max_backoff, previous_base * 2) if failed else interval
+    base = max(interval, base)
+    lower = max(1.0, base * (1.0 - jitter))
+    upper = min(max_backoff, base * (1.0 + jitter))
+    if upper < lower:
+        upper = lower
+    sampler = random.random if rng is None else rng
+    delay = int(round(lower + (upper - lower) * sampler()))
+    return base, max(1, delay)
+
+
+def resolve_update_config(settings: "Settings", env: Optional[dict] = None) -> tuple[dict, list[str]]:
+    """Read validated update schedule settings with environment overrides."""
+    env = os.environ if env is None else env
+    stored = settings.updates if isinstance(settings.updates, dict) else {}
+    interval = stored.get("interval_seconds", UPDATE_DEFAULT_INTERVAL_SECONDS)
+    max_backoff = stored.get("max_backoff_seconds", UPDATE_DEFAULT_MAX_BACKOFF_SECONDS)
+    jitter = stored.get("jitter", UPDATE_DEFAULT_JITTER)
+    notes: list[str] = []
+
+    def _read_int(name: str, value: object, fallback: int) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return fallback
+        return parsed
+
+    def _read_float(name: str, value: object, fallback: float) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return fallback
+        return parsed
+
+    env_interval = env.get("DSH_DESKTOP_UPDATE_CHECK_INTERVAL_SECONDS")
+    if env_interval is not None:
+        parsed = _read_int("interval", env_interval, 0)
+        if parsed >= 1:
+            interval = parsed
+        else:
+            notes.append(f"invalid DSH_DESKTOP_UPDATE_CHECK_INTERVAL_SECONDS={env_interval!r}")
+    env_backoff = env.get("DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_SECONDS")
+    if env_backoff is not None:
+        parsed = _read_int("backoff", env_backoff, 0)
+        if parsed >= 1:
+            max_backoff = parsed
+        else:
+            notes.append(f"invalid DSH_DESKTOP_UPDATE_CHECK_MAX_BACKOFF_SECONDS={env_backoff!r}")
+    env_jitter = env.get("DSH_DESKTOP_UPDATE_CHECK_JITTER")
+    if env_jitter is not None:
+        try:
+            parsed_jitter = float(env_jitter)
+        except (TypeError, ValueError):
+            parsed_jitter = -1.0
+        if 0.0 <= parsed_jitter <= 1.0:
+            jitter = parsed_jitter
+        else:
+            notes.append(f"invalid DSH_DESKTOP_UPDATE_CHECK_JITTER={env_jitter!r}")
+    try:
+        interval = int(interval)
+        max_backoff = int(max_backoff)
+        jitter = float(jitter)
+    except (TypeError, ValueError):
+        interval = UPDATE_DEFAULT_INTERVAL_SECONDS
+        max_backoff = UPDATE_DEFAULT_MAX_BACKOFF_SECONDS
+        jitter = UPDATE_DEFAULT_JITTER
+    if interval < 60:
+        notes.append("update interval was below 60 seconds; using default")
+        interval = UPDATE_DEFAULT_INTERVAL_SECONDS
+    if max_backoff < interval:
+        notes.append("update max backoff was below interval; using interval")
+        max_backoff = interval
+    if not 0.0 <= jitter <= 1.0:
+        jitter = UPDATE_DEFAULT_JITTER
+    return (
+        {
+            "auto_check": bool(stored.get("auto_check", True)),
+            "interval_seconds": interval,
+            "max_backoff_seconds": max_backoff,
+            "jitter": jitter,
+        },
+        notes,
+    )
+
+
+def classify_update_error(operation: str, message: str) -> str:
+    text = (message or "").lower()
+    if "version-mismatch" in text:
+        return "version-mismatch"
+    if any(item in text for item in ("enospc", "no space left", "not enough space")):
+        return "space"
+    if any(
+        item in text
+        for item in (
+            "eacces",
+            "eperm",
+            "permission denied",
+            "operation not permitted",
+            "access is denied",
+        )
+    ):
+        return "permission"
+    if any(item in text for item in ("ebusy", "resource temporarily unavailable", "is busy")):
+        return "busy"
+    if any(
+        item in text
+        for item in (
+            "command not found",
+            "not found",
+            "no such file or directory",
+            "enoent",
+        )
+    ) and not any(
+        item in text
+        for item in (
+            "name or service not known",
+            "temporary failure in name resolution",
+            "getaddrinfo",
+        )
+    ):
+        return "missing-command"
+    if any(
+        item in text
+        for item in (
+            "timed out",
+            "timeout",
+            "urlopen error",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "connection refused",
+            "connection reset",
+            "network is unreachable",
+            "err_internet_disconnected",
+            "err_name_not_resolved",
+            "err_connection",
+            "ssl",
+        )
+    ):
+        return "network"
+    return "unknown"
+
+
+def update_error_summary(code: str) -> str:
+    return tr(
+        {
+            "network": "err_network",
+            "space": "err_space",
+            "permission": "err_permission",
+            "busy": "err_busy",
+            "missing-command": "err_missing_command",
+            "version-mismatch": "err_version_mismatch",
+            "unknown": "err_unknown",
+        }.get(code, "err_unknown")
+    )
+
 try:  # PyGObject >= 3.50 exposes GLibUnix.signal_add
+    try:
+        gi.require_version("GLibUnix", "2.0")
+    except ValueError:
+        pass
     from gi.repository import GLibUnix
 
     _SIGNAL_ADD = GLibUnix.signal_add
@@ -99,8 +678,9 @@ except (ImportError, AttributeError):  # pragma: no cover - old PyGObject
 
 
 def log(message: str) -> None:
-    """Append one line to the state log and mirror it to stderr when asked."""
-    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}"
+    """Append one redacted line to the state log and mirror it when asked."""
+    safe_message = redact_sensitive(str(message))
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {safe_message}"
     if VERBOSE:
         print(line, file=sys.stderr)
     try:
@@ -111,6 +691,194 @@ def log(message: str) -> None:
             handle.write(line + "\n")
     except OSError:
         pass
+
+
+def read_log_tail(max_lines: int = 40, max_bytes: int = CRASH_TAIL_BYTES) -> str:
+    """Read the end of app.log without leaking tokens."""
+    try:
+        with open(LOG_FILE, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            data = handle.read()
+        text = data.decode("utf-8", "replace")
+    except OSError:
+        return ""
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    return redact_sensitive("\n".join(lines))
+
+
+def _session_facts() -> dict:
+    return {
+        "desktop": (os.environ.get("XDG_CURRENT_DESKTOP") or os.environ.get("DESKTOP_SESSION") or "")[:120],
+        "sessionType": (os.environ.get("XDG_SESSION_TYPE") or "")[:20],
+    }
+
+
+def crash_report_payload(
+    kind: str,
+    message: str,
+    *,
+    command: Optional[list[str]] = None,
+    exit_code: Optional[int] = None,
+    signal_name: Optional[str] = None,
+    phase: str = "running",
+    log_tail: str = "",
+    dsh_version: Optional[str] = None,
+    session: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    timestamp = now if now is not None else datetime.now().astimezone()
+    tail = redact_sensitive(log_tail or "")
+    encoded = tail.encode("utf-8")
+    if len(encoded) > CRASH_TAIL_BYTES:
+        tail = encoded[-CRASH_TAIL_BYTES:].decode("utf-8", "ignore")
+    payload = {
+        "schemaVersion": 1,
+        "time": timestamp.isoformat(timespec="seconds"),
+        "appVersion": APP_VERSION,
+        "phase": phase,
+        "kind": kind,
+        "message": redact_sensitive(str(message))[:4000],
+        "dshVersion": dsh_version,
+        "command": [redact_sensitive(str(part)) for part in (command or [])],
+        "exitCode": exit_code,
+        "signal": signal_name,
+        "session": session if session is not None else _session_facts(),
+        "logTail": tail,
+    }
+    return payload
+
+
+def _write_private_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except Exception:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def prune_crash_reports(directory: Path, keep: int = CRASH_KEEP) -> None:
+    try:
+        entries = [item for item in directory.iterdir() if item.is_file() and item.suffix == ".json"]
+    except OSError:
+        return
+    entries.sort(key=lambda item: item.stat().st_mtime if item.exists() else 0, reverse=True)
+    for item in entries[keep:]:
+        try:
+            item.unlink()
+        except OSError:
+            pass
+
+
+def write_crash_report(
+    kind: str,
+    message: str,
+    *,
+    command: Optional[list[str]] = None,
+    exit_code: Optional[int] = None,
+    signal_name: Optional[str] = None,
+    phase: str = "running",
+    log_tail: str = "",
+    dsh_version: Optional[str] = None,
+    directory: Optional[Path] = None,
+    now: Optional[datetime] = None,
+) -> Optional[Path]:
+    """Persist a bounded, redacted crash report; return its path or None."""
+    target_dir = Path(directory) if directory is not None else CRASH_DIR
+    payload = crash_report_payload(
+        kind,
+        message,
+        command=command,
+        exit_code=exit_code,
+        signal_name=signal_name,
+        phase=phase,
+        log_tail=log_tail,
+        dsh_version=dsh_version,
+        now=now,
+    )
+    timestamp = (now if now is not None else datetime.now()).strftime("%Y%m%d-%H%M%S-%f")
+    target = target_dir / f"{timestamp}-{os.getpid()}.json"
+    try:
+        _write_private_json(target, payload)
+        prune_crash_reports(target_dir)
+        return target
+    except OSError as exc:
+        log(f"crash report could not be written: {exc}")
+        return None
+
+
+class UpdateJournal:
+    """Bounded JSONL journal of update phases with fixed, non-secret fields."""
+
+    ALLOWED_FIELDS = {
+        "phase",
+        "operation",
+        "currentVersion",
+        "targetVersion",
+        "percent",
+        "errorCode",
+    }
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path is not None else UPDATE_JOURNAL_FILE
+        self.sequence = 0
+        self.disabled = False
+
+    def append(self, event: str, **fields: object) -> None:
+        if self.disabled:
+            return
+        record: dict = {
+            "schemaVersion": 1,
+            "sequence": self.sequence,
+            "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "pid": os.getpid(),
+            "appVersion": APP_VERSION,
+            "event": event,
+        }
+        for key, value in fields.items():
+            if key not in self.ALLOWED_FIELDS or value is None:
+                continue
+            record[key] = value
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                size = self.path.stat().st_size
+            except OSError:
+                size = 0
+            if size + len(line.encode("utf-8")) > UPDATE_JOURNAL_MAX_BYTES:
+                backup = self.path.with_name(self.path.name + ".1")
+                try:
+                    os.replace(self.path, backup)
+                except OSError:
+                    pass
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            self.disabled = True
+            log(f"update journal disabled: {exc}")
+        self.sequence += 1
 
 
 def port_is_free(port: int) -> bool:
@@ -182,7 +950,7 @@ def probe_dsh(command: list[str]) -> tuple[bool, str]:
     first_line = output.splitlines()[0].strip() if output else f"код возврата {result.returncode}"
     lowered = output.lower()
     if "distributed shell" in lowered or "dancer's shell" in lowered:
-        return False, "это Distributed Shell (пакет dsh), а не DeepSeek Harness"
+        return False, tr("probe_distributed_shell")
     if result.returncode == 0 and DSH_VERSION_RE.search(output):
         return True, first_line
     return False, first_line
@@ -203,6 +971,12 @@ def _dsh_candidates() -> list[list[str]]:
         Path("/usr/bin"),
     ):
         candidates.append([str(base / "dsh")])
+    path_entries = (os.environ.get("PATH", "") + os.pathsep + (_login_shell_path() or "")).split(
+        os.pathsep
+    )
+    for entry in path_entries:
+        if entry:
+            candidates.append([str(Path(entry) / "dsh")])
     candidates.extend([str(path)] for path in sorted(Path.home().glob(".nvm/versions/node/*/bin/dsh"), reverse=True))
     login_found = _which_via_login_shell("dsh")
     if login_found:
@@ -217,25 +991,57 @@ def _dsh_candidates() -> list[list[str]]:
     return candidates
 
 
+def _is_own_launcher(path: str) -> bool:
+    """True for our managed ``dsh`` launcher (avoid probing it recursively)."""
+    try:
+        candidate = Path(path).expanduser()
+        launcher = (PKG_DIR / "bin" / "dsh").resolve()
+        if candidate.resolve() == launcher or candidate == (PKG_DIR / "bin" / "dsh"):
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def resolve_dsh_command(
     explicit: Optional[list[str]],
     saved: Optional[list[str]],
 ) -> tuple[Optional[list[str]], list[str]]:
     """Locate and validate the dsh executable; return it plus rejection notes."""
-    for spec in (explicit, saved):
-        if spec:
-            return list(spec), []
+    notes: list[str] = []
+    configured: list[tuple[str, Optional[list[str]]]] = []
+    if explicit:
+        configured.append(("explicit", explicit))
     env_spec = os.environ.get("DSH_DESKTOP_DSH")
     if env_spec:
-        return shlex.split(env_spec), []
+        try:
+            configured.append(("env", shlex.split(env_spec)))
+        except ValueError as exc:
+            notes.append(f"DSH_DESKTOP_DSH — {exc}")
+    if saved:
+        configured.append(("saved", saved))
+    for source, spec in configured:
+        if not spec:
+            continue
+        key = " ".join(spec)
+        if _is_own_launcher(spec[0]):
+            notes.append(f"{key} — {tr('probe_own_launcher')}")
+            continue
+        ok, detail = probe_dsh(list(spec))
+        if ok:
+            log(f"accepted dsh candidate ({source}) {key} ({detail})")
+            return list(spec), notes
+        log(f"rejected dsh candidate ({source}) {key}: {detail}")
+        notes.append(f"{key} — {detail}")
 
-    notes: list[str] = []
     seen: set[str] = set()
     for command in _dsh_candidates():
         key = " ".join(command)
         if key in seen:
             continue
         seen.add(key)
+        if _is_own_launcher(command[0]):
+            continue
         path = Path(command[0])
         if not (path.is_file() and os.access(path, os.X_OK)):
             continue
@@ -349,7 +1155,7 @@ def build_update_command(
     update is possible (custom/local install) or a required tool is missing.
     """
     if not command:
-        return None, "dsh не найден."
+        return None, tr("update_no_dsh")
     package = f"{DSH_PACKAGE}@{target_version}"
     exe = Path(command[0]).expanduser()
     try:
@@ -363,31 +1169,27 @@ def build_update_command(
         # directory instead of rewriting the cache the app is running from.
         npx = find_tool("npx")
         if npx is None:
-            return None, "Не найден npx. Обновите вручную: npm install -g @deepseek-ai/dsh@latest"
+            return None, tr("update_manual_npx")
         return [npx, "-y", package, "--version"], ""
 
     if ".bun" in parts:
         bun = find_tool("bun")
         if bun is None:
-            return None, "Не найден bun. Обновите вручную: bun add -g @deepseek-ai/dsh@latest"
+            return None, tr("update_manual_bun")
         return [bun, "add", "-g", package], ""
 
     if ".volta" in parts:
         volta = find_tool("volta")
         if volta is None:
-            return None, "Не найден volta. Обновите вручную: volta install @deepseek-ai/dsh@latest"
+            return None, tr("update_manual_volta")
         return [volta, "install", package], ""
 
     npm = find_tool("npm")
     if npm is None:
-        return None, "Не найден npm. Обновите вручную: npm install -g @deepseek-ai/dsh@latest"
+        return None, tr("update_manual_npm")
     global_root = npm_global_root(npm)
     if global_root is None or global_root not in resolved.parents:
-        return None, (
-            "Автоматическое обновление работает для установок из npm (глобально или через npx), "
-            f"bun и volta. Установку в {resolved} обновите вручную: "
-            "npm install -g @deepseek-ai/dsh@latest"
-        )
+        return None, tr("update_manual_custom", path=resolved)
     return [npm, "install", "-g", package], ""
 
 
@@ -434,12 +1236,24 @@ class Settings:
     preferred_port: int = 3080
     devtools: bool = False
     window: dict = field(default_factory=dict)
+    locale: str = "auto"
+    updates: dict = field(
+        default_factory=lambda: {
+            "auto_check": True,
+            "interval_seconds": UPDATE_DEFAULT_INTERVAL_SECONDS,
+            "max_backoff_seconds": UPDATE_DEFAULT_MAX_BACKOFF_SECONDS,
+            "jitter": UPDATE_DEFAULT_JITTER,
+        }
+    )
+    command: dict = field(default_factory=lambda: {"directory": None})
+    version: int = 2
+    extra: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> "Settings":
         try:
             data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, UnicodeError, ValueError):
             return cls()
         if not isinstance(data, dict):
             return cls()
@@ -447,28 +1261,91 @@ class Settings:
         if not (isinstance(command, list) and all(isinstance(part, str) for part in command)):
             command = None
         port = data.get("preferred_port")
-        if not isinstance(port, int) or not 0 <= port <= 65535:
+        if not isinstance(port, int) or isinstance(port, bool) or not 0 <= port <= 65535:
             port = 3080
         window = data.get("window") if isinstance(data.get("window"), dict) else {}
+        locale = data.get("locale")
+        if locale not in ("auto", "ru", "en"):
+            locale = "auto"
+        updates = {
+            "auto_check": True,
+            "interval_seconds": UPDATE_DEFAULT_INTERVAL_SECONDS,
+            "max_backoff_seconds": UPDATE_DEFAULT_MAX_BACKOFF_SECONDS,
+            "jitter": UPDATE_DEFAULT_JITTER,
+        }
+        raw_updates = data.get("updates")
+        if isinstance(raw_updates, dict):
+            if isinstance(raw_updates.get("auto_check"), bool):
+                updates["auto_check"] = raw_updates["auto_check"]
+            interval = raw_updates.get("interval_seconds")
+            if isinstance(interval, int) and not isinstance(interval, bool) and interval >= 60:
+                updates["interval_seconds"] = interval
+            max_backoff = raw_updates.get("max_backoff_seconds")
+            if isinstance(max_backoff, int) and not isinstance(max_backoff, bool) and max_backoff >= 60:
+                updates["max_backoff_seconds"] = max_backoff
+            jitter = raw_updates.get("jitter")
+            if isinstance(jitter, (int, float)) and not isinstance(jitter, bool) and 0.0 <= float(jitter) <= 1.0:
+                updates["jitter"] = float(jitter)
+            if updates["max_backoff_seconds"] < updates["interval_seconds"]:
+                updates["max_backoff_seconds"] = updates["interval_seconds"]
+        raw_command = data.get("command")
+        command_settings = {"directory": None}
+        if isinstance(raw_command, dict):
+            directory = raw_command.get("directory")
+            if isinstance(directory, str) and directory.startswith("/"):
+                command_settings["directory"] = directory
+        known = {
+            "dsh_command",
+            "preferred_port",
+            "devtools",
+            "window",
+            "locale",
+            "updates",
+            "command",
+            "version",
+        }
+        extra = {key: value for key, value in data.items() if key not in known}
         return cls(
             dsh_command=command,
             preferred_port=port,
             devtools=bool(data.get("devtools")),
             window=window,
+            locale=locale,
+            updates=updates,
+            command=command_settings,
+            version=2,
+            extra=extra,
         )
 
     def save(self) -> None:
         try:
             CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            payload = {
+            payload = dict(self.extra)
+            payload.update({
+                "version": 2,
                 "dsh_command": self.dsh_command,
                 "preferred_port": self.preferred_port,
                 "devtools": self.devtools,
                 "window": self.window,
-            }
-            tmp = SETTINGS_FILE.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(SETTINGS_FILE)
+                "locale": self.locale,
+                "updates": self.updates,
+                "command": self.command,
+            })
+            tmp = SETTINGS_FILE.with_name(f"{SETTINGS_FILE.name}.{os.getpid()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp, SETTINGS_FILE)
         except OSError as exc:
             log(f"cannot save settings: {exc}")
 
@@ -485,6 +1362,10 @@ class Options:
     snapshot_delay: float = 6.0
     quit_after: Optional[float] = None
     verbose: bool = False
+    manage_command: Optional[str] = None
+    expected: Optional[str] = None
+    command_dir: Optional[str] = None
+    print_crash_dir: bool = False
 
 
 def parse_args(argv: list[str]) -> Options:
@@ -503,6 +1384,14 @@ def parse_args(argv: list[str]) -> Options:
     parser.add_argument("--snapshot", metavar="PATH", help=argparse.SUPPRESS)
     parser.add_argument("--snapshot-delay", type=float, default=6.0, metavar="SEC", help=argparse.SUPPRESS)
     parser.add_argument("--quit-after", type=float, metavar="SEC", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--manage-command",
+        choices=("inspect", "install", "repair", "remove"),
+        help="управлять командой dsh в PATH без запуска графического интерфейса",
+    )
+    parser.add_argument("--expected", metavar="FINGERPRINT", help="ожидаемый fingerprint для --manage-command", )
+    parser.add_argument("--command-dir", metavar="DIR", help="каталог для управляемой команды dsh")
+    parser.add_argument("--print-crash-dir", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     return Options(
         attach=args.attach or args.url,
@@ -513,6 +1402,10 @@ def parse_args(argv: list[str]) -> Options:
         snapshot_delay=args.snapshot_delay,
         quit_after=args.quit_after,
         verbose=args.verbose,
+        manage_command=args.manage_command,
+        expected=args.expected,
+        command_dir=args.command_dir,
+        print_crash_dir=args.print_crash_dir,
     )
 
 
@@ -530,11 +1423,19 @@ class DshServer(GObject.GObject):
         "stopped": (GObject.SignalFlags.RUN_FIRST, None, (int,)),
     }
 
-    def __init__(self, command: list[str], port: int, extra_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        command: list[str],
+        port: int,
+        extra_path: Optional[str] = None,
+        *,
+        safe_mode: bool = False,
+    ) -> None:
         super().__init__()
         self.command = list(command)
         self.port = port
         self.extra_path = extra_path
+        self.safe_mode = safe_mode
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
         self._url: Optional[str] = None
@@ -543,6 +1444,9 @@ class DshServer(GObject.GObject):
         self._finished = False
         self._timeout_id: Optional[int] = None
         self.tail: Deque[str] = deque(maxlen=200)
+        self.failure_kind: Optional[str] = None
+        self.exit_code: Optional[int] = None
+        self.spawn_argv: list[str] = []
 
     # -- lifecycle ------------------------------------------------------
 
@@ -554,13 +1458,39 @@ class DshServer(GObject.GObject):
     def url(self) -> Optional[str]:
         return self._url
 
+    def build_argv(self) -> list[str]:
+        """Arguments for one ``dsh web`` (or safe-profile) launch."""
+        if self.safe_mode:
+            return [
+                *self.command,
+                "--profile",
+                SAFE_PROFILE,
+                "--from-default-profile",
+                "web",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(self.port),
+                "--no-open",
+            ]
+        return [
+            *self.command,
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "--no-open",
+        ]
+
     def start(self) -> None:
         if self._proc is not None:
             return
         env = os.environ.copy()
         if self.extra_path:
             env["PATH"] = self.extra_path + os.pathsep + env.get("PATH", "")
-        argv = [*self.command, "web", "--port", str(self.port), "--no-open"]
+        argv = self.build_argv()
+        self.spawn_argv = list(argv)
         log("starting: " + " ".join(shlex.quote(part) for part in argv))
         try:
             self._proc = subprocess.Popen(
@@ -578,7 +1508,8 @@ class DshServer(GObject.GObject):
                 preexec_fn=_child_pdeathsig,
             )
         except OSError as exc:
-            GLib.idle_add(self._emit_failed, f"Не удалось запустить «{' '.join(argv)}»: {exc}")
+            message = tr("error_spawn_failed", command=" ".join(argv), error=exc)
+            GLib.idle_add(self._emit_failed, message, "spawn-failed")
             return
         self._thread = threading.Thread(target=self._read_output, name="dsh-log", daemon=True)
         self._thread.start()
@@ -623,17 +1554,24 @@ class DshServer(GObject.GObject):
         if proc is None or proc.stdout is None:
             return
         for raw in proc.stdout:
-            line = ANSI_RE.sub("", raw.rstrip("\n"))
+            plain = ANSI_RE.sub("", raw.rstrip("\n"))
+            line = redact_sensitive(plain)
             if not line.strip():
                 continue
             self.tail.append(line)
             log("dsh: " + line)
             if self._url is None:
-                match = URL_RE.search(line)
+                match = URL_RE.search(plain)
                 if match:
-                    self._url = match.group(1)
-                    GLib.idle_add(self._emit_ready, self._url)
+                    candidate = validate_ready_url(match.group(1))
+                    if candidate is None:
+                        self.failure_kind = "bad-url"
+                        GLib.idle_add(self._emit_failed, tr("error_bad_url"), "bad-url")
+                    else:
+                        self._url = candidate
+                        GLib.idle_add(self._emit_ready, self._url)
         code = proc.wait()
+        self.exit_code = code
         GLib.idle_add(self._emit_exit, code)
 
     def _emit_ready(self, url: str) -> bool:
@@ -646,10 +1584,12 @@ class DshServer(GObject.GObject):
         self.emit("ready", url)
         return False
 
-    def _emit_failed(self, message: str) -> bool:
+    def _emit_failed(self, message: str, kind: str = "startup") -> bool:
         if self._finished or self._stopping:
             return False
         self._finished = True
+        if self.failure_kind is None:
+            self.failure_kind = kind
         self.emit("failed", message)
         return False
 
@@ -661,8 +1601,10 @@ class DshServer(GObject.GObject):
             GLib.source_remove(self._timeout_id)
             self._timeout_id = None
         if not self._ready:
+            if self.failure_kind is None:
+                self.failure_kind = "exited-before-ready"
             detail = "\n".join(list(self.tail)[-12:]).strip()
-            message = f"Сервер dsh web завершился с кодом {code} до готовности."
+            message = tr("error_exited_before_ready", code=code)
             if detail:
                 message += "\n\n" + detail
             self.emit("failed", message)
@@ -673,11 +1615,13 @@ class DshServer(GObject.GObject):
     def _on_timeout(self) -> bool:
         self._timeout_id = None
         if not self._ready:
+            if self.failure_kind is None:
+                self.failure_kind = "timeout"
             detail = "\n".join(list(self.tail)[-12:]).strip()
-            message = "Сервер dsh web не сообщил адрес за 180 секунд."
+            message = tr("error_timeout")
             if detail:
                 message += "\n\n" + detail
-            self._emit_failed(message)
+            self._emit_failed(message, "timeout")
         return False
 
 
@@ -702,10 +1646,25 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self._update_bar: Optional[Gtk.InfoBar] = None
         self._update_label: Optional[Gtk.Label] = None
         self._update_button: Optional[Gtk.Button] = None
-        self._checking_updates = False
-        self._updating = False
         self._available_update: Optional[tuple[str, str]] = None
         self._dismissed_update: Optional[str] = None
+        self._update_config, update_notes = resolve_update_config(self.settings)
+        for note in update_notes:
+            log(f"update configuration: {note}")
+        self._update_base_delay = float(self._update_config["interval_seconds"])
+        self._update_timer: Optional[int] = None
+        self._update_state = "idle"
+        self._update_current_version: Optional[str] = None
+        self._update_previous_command: Optional[list[str]] = None
+        self._update_journal = UpdateJournal()
+        self._update_journal.append("started")
+        self._last_crash_report: Optional[Path] = None
+        self._error_plain: tuple[str, str, str] = ("", "", "")
+        self._safe_mode = False
+        self._theme_manager = None
+        self._download_timers: dict[int, int] = {}
+        self._download_paths: dict[int, tuple[Path, bool]] = {}
+        self._command_busy = False
 
         self.set_title(APP_NAME)
         self.set_default_size(1280, 860)
@@ -749,14 +1708,14 @@ class DesktopWindow(Gtk.ApplicationWindow):
         header.pack_start(self._spinner)
 
         reload_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
-        reload_button.set_tooltip_text("Перезагрузить страницу (Ctrl+R)")
+        reload_button.set_tooltip_text(tr("tooltip_reload"))
         reload_button.connect("clicked", lambda *_: self.reload())
         header.pack_start(reload_button)
         self._reload_button = reload_button
 
         menu_button = Gtk.MenuButton()
         menu_button.set_image(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
-        menu_button.set_tooltip_text("Меню приложения")
+        menu_button.set_tooltip_text(tr("tooltip_menu"))
         menu_button.set_menu_model(self.app.build_menu())
         header.pack_end(menu_button)
 
@@ -797,7 +1756,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self._update_label.set_margin_end(4)
         bar.get_content_area().add(self._update_label)
 
-        self._update_button = bar.add_button("Обновить", UPDATE_RESPONSE_ID)
+        self._update_button = bar.add_button(tr("button_update"), UPDATE_RESPONSE_ID)
         self._update_button.get_style_context().add_class("suggested-action")
         bar.connect("response", self._on_update_bar_response)
 
@@ -818,11 +1777,11 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self._loading_spinner.start()
         box.pack_start(self._loading_spinner, False, False, 0)
         title = Gtk.Label()
-        title.set_markup('<span size="x-large" weight="bold">Запуск DeepSeek Harness…</span>')
-        box.pack_start(title, False, False, 0)
-        self._loading_label = Gtk.Label(
-            label="Поднимаем локальный сервер dsh web.\nПервый запуск может занять до минуты."
+        title.set_markup(
+            f'<span size="x-large" weight="bold">{GLib.markup_escape_text(tr("loading_title"))}</span>'
         )
+        box.pack_start(title, False, False, 0)
+        self._loading_label = Gtk.Label(label=tr("loading_server"))
         self._loading_label.set_line_wrap(True)
         self._loading_label.set_max_width_chars(46)
         self._loading_label.set_justify(Gtk.Justification.CENTER)
@@ -848,7 +1807,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
             box.pack_start(Gtk.Image.new_from_file(str(icon_path)), False, False, 0)
 
         self._error_title = Gtk.Label()
-        self._error_title.set_markup("<b>Ошибка</b>")
+        self._error_title.set_markup(f"<b>{GLib.markup_escape_text(tr('error_title_default'))}</b>")
         self._error_title.set_line_wrap(True)
         self._error_title.set_justify(Gtk.Justification.CENTER)
         box.pack_start(self._error_title, False, False, 0)
@@ -879,17 +1838,32 @@ class DesktopWindow(Gtk.ApplicationWindow):
 
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         buttons.set_halign(Gtk.Align.CENTER)
-        retry = Gtk.Button(label="Повторить")
+        retry = Gtk.Button(label=tr("button_retry"))
         retry.get_style_context().add_class("suggested-action")
         retry.connect("clicked", lambda *_: self.start_server())
-        locate = Gtk.Button(label="Указать путь к dsh…")
+        safe = Gtk.Button(label=tr("button_safe_mode"))
+        safe.connect("clicked", lambda *_: self.start_server(safe_mode=True))
+        locate = Gtk.Button(label=tr("button_locate"))
         locate.connect("clicked", lambda *_: self.app.locate_dsh(self))
-        open_log = Gtk.Button(label="Открыть журнал")
-        open_log.connect("clicked", lambda *_: self.open_log())
         buttons.pack_start(retry, False, False, 0)
+        buttons.pack_start(safe, False, False, 0)
         buttons.pack_start(locate, False, False, 0)
-        buttons.pack_start(open_log, False, False, 0)
         box.pack_start(buttons, False, False, 0)
+
+        secondary = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        secondary.set_halign(Gtk.Align.CENTER)
+        copy_details = Gtk.Button(label=tr("button_copy_details"))
+        copy_details.connect("clicked", lambda *_: self.copy_error_details())
+        open_log = Gtk.Button(label=tr("button_open_log"))
+        open_log.connect("clicked", lambda *_: self.open_log())
+        open_report = Gtk.Button(label=tr("button_open_report"))
+        open_report.set_sensitive(False)
+        open_report.connect("clicked", lambda *_: self.open_crash_report())
+        self._error_report_button = open_report
+        secondary.pack_start(copy_details, False, False, 0)
+        secondary.pack_start(open_log, False, False, 0)
+        secondary.pack_start(open_report, False, False, 0)
+        box.pack_start(secondary, False, False, 0)
 
         outer.add(box)
         return outer
@@ -899,7 +1873,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
         view.set_hexpand(True)
         view.set_vexpand(True)
         settings = view.get_settings()
-        settings.set_enable_developer_extras(True)
+        settings.set_enable_developer_extras(bool(self.options.devtools or self.settings.devtools))
         settings.set_enable_javascript(True)
         settings.set_enable_webgl(True)
         settings.set_enable_media(True)
@@ -924,6 +1898,63 @@ class DesktopWindow(Gtk.ApplicationWindow):
         # Downloads are announced by the WebContext, not the WebView, in WebKitGTK 4.1.
         context = WebKit2.WebContext.get_default()
         context.connect("download-started", self._on_download_started)
+
+        try:
+            manager = view.get_user_content_manager()
+            manager.register_script_message_handler("dshThemeSource")
+            manager.connect("script-message-received::dshThemeSource", self._on_theme_message)
+            manager.add_script(
+                WebKit2.UserScript.new(
+                    THEME_OBSERVER_JS,
+                    WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                    WebKit2.UserScriptInjectionTime.END,
+                    None,
+                    None,
+                )
+            )
+            self._theme_manager = manager
+        except Exception as exc:  # theme sync is an enhancement, never fatal
+            log(f"theme sync unavailable: {exc}")
+
+    @staticmethod
+    def _js_string(value: object) -> Optional[str]:
+        try:
+            js_value = value.get_js_value() if hasattr(value, "get_js_value") else value
+            if hasattr(js_value, "to_string"):
+                return str(js_value.to_string())
+            if hasattr(js_value, "get_string"):
+                return str(js_value.get_string())
+            return str(js_value)
+        except Exception:
+            return None
+
+    def _on_theme_message(self, _manager, value) -> None:
+        source = self._js_string(value)
+        if source is None:
+            return
+        source = source.strip().strip('"').strip("'")
+        if source in ("light", "dark", "system"):
+            self._apply_theme_source(source)
+
+    def _apply_theme_source(self, source: str) -> None:
+        try:
+            settings = Gtk.Settings.get_default()
+            if settings is None:
+                return
+            if source == "dark":
+                dark = True
+            elif source == "light":
+                dark = False
+            else:
+                dark = False
+                try:
+                    gnome = Gio.Settings.new("org.gnome.desktop.interface")
+                    dark = gnome.get_string("color-scheme") == "prefer-dark"
+                except Exception:
+                    dark = False
+            settings.set_property("gtk-application-prefer-dark-theme", dark)
+        except Exception as exc:
+            log(f"cannot apply theme source {source!r}: {exc}")
 
 
 
@@ -981,35 +2012,54 @@ class DesktopWindow(Gtk.ApplicationWindow):
 
     def attach(self, url: str) -> None:
         self._origin = self._origin_of(url)
-        self._set_status("Подключение…")
-        self._show_loading("Подключаемся к внешнему серверу dsh web.")
+        self._set_status(tr("status_connecting"))
+        self._show_loading(tr("loading_attach"))
         self.view.load_uri(url)
 
-    def start_server(self) -> None:
+    def _set_safe_mode_title(self) -> None:
+        if self._safe_mode:
+            self.set_title(f"{APP_NAME} ({tr('safe_mode_badge')})")
+        else:
+            self.set_title(APP_NAME)
+
+    def start_server(self, safe_mode: bool = False) -> None:
         if self._server is not None and self._server.running:
-            return
+            if not safe_mode:
+                return
+            self._stop_server()
+        self._safe_mode = bool(safe_mode)
+        self._set_safe_mode_title()
         self._stop_server()
         command = self.app.resolve_command()
         if command is None:
             details = "\n".join(self.app.resolution_notes)
             self._show_error(
-                "Не найден dsh от DeepSeek Harness",
-                "Установите CLI командой npm install -g @deepseek-ai/dsh "
-                "или укажите путь к нему вручную.",
+                tr("error_missing_dsh_title"),
+                tr("error_missing_dsh_message"),
                 details or self._log_text(),
+                kind="missing-dsh",
             )
-            self._set_status("dsh не найден")
+            self._set_status(tr("status_dsh_not_found"))
             return
 
         preferred = self.app.preferred_port()
+        fallback = False
+        requested_port = preferred
         if preferred and not port_is_free(preferred):
             log(f"port {preferred} is busy; letting the OS pick a free port")
             preferred = 0
+            fallback = True
 
-        self._show_loading("Поднимаем локальный сервер dsh web.")
-        self._set_status("Запуск сервера…")
+        if self._safe_mode:
+            loading = tr("loading_safe_mode")
+        elif fallback:
+            loading = tr("loading_server_fallback", port=requested_port)
+        else:
+            loading = tr("loading_server")
+        self._show_loading(loading)
+        self._set_status(tr("status_starting_server"))
 
-        server = DshServer(command, preferred, self.app.child_path())
+        server = DshServer(command, preferred, self.app.child_path(), safe_mode=self._safe_mode)
         server.connect("ready", self._on_server_ready)
         server.connect("failed", self._on_server_failed)
         server.connect("stopped", self._on_server_stopped)
@@ -1022,30 +2072,48 @@ class DesktopWindow(Gtk.ApplicationWindow):
             self._server = None
 
     def _on_server_ready(self, _server: DshServer, url: str) -> None:
-        log(f"server ready: {url}")
+        log(f"server ready: {redact_sensitive(url)}")
         self._origin = self._origin_of(url)
-        self._set_status("Загрузка интерфейса…")
+        self._set_status(tr("status_loading_ui"))
         self.view.load_uri(url)
 
     def _on_server_failed(self, server: DshServer, message: str) -> None:
-        log("server failed: " + message.replace("\n", " | ")[:400])
-        self._set_status("Ошибка запуска")
+        combined = message + "\n" + "\n".join(list(server.tail))
+        kind = server.failure_kind or "startup"
+        title = tr("error_start_title")
+        if EADDRINUSE_RE.search(combined):
+            kind = "address-in-use"
+            title = tr("error_port_busy_title")
+            message = tr("error_port_busy_message")
+        elif kind == "bad-url":
+            message = tr("error_bad_url")
+        log("server failed: " + redact_sensitive(message.replace("\n", " | ")[:400]))
+        self._set_status(tr("status_start_failed"))
         self._show_error(
-            "Не удалось запустить DeepSeek Harness",
+            title,
             message,
             "\n".join(list(server.tail)[-40:]),
+            kind=kind,
+            command=server.spawn_argv,
+            exit_code=server.exit_code,
+            phase="startup",
         )
+        self._stop_server()
 
     def _on_server_stopped(self, server: DshServer, code: int) -> None:
         if self._shutting_down:
             return
         log(f"server stopped unexpectedly with code {code}")
-        self._set_status("Сервер остановлен")
+        self._set_status(tr("status_server_stopped"))
         self._show_error(
-            "Сервер неожиданно остановился",
-            f"Процесс dsh web завершился с кодом {code}. Перезапустите сервер, чтобы продолжить.",
+            tr("error_exit_after_ready"),
+            tr("error_exit_after_ready_message", code=code),
             "\n".join(list(server.tail)[-40:]),
+            kind="exit-after-ready",
+            command=server.spawn_argv,
+            exit_code=code,
         )
+        self._server = None
 
     @property
     def _shutting_down(self) -> bool:
@@ -1062,9 +2130,47 @@ class DesktopWindow(Gtk.ApplicationWindow):
         self._spinner.start()
         self._stack.set_visible_child_name("loading")
 
-    def _show_error(self, title: str, message: str, log_text: str = "") -> None:
+    def _show_error(
+        self,
+        title: str,
+        message: str,
+        log_text: str = "",
+        *,
+        kind: str = "unknown",
+        fatal: bool = True,
+        command: Optional[list[str]] = None,
+        exit_code: Optional[int] = None,
+        phase: str = "running",
+    ) -> None:
         if self._shutting_down:
             return
+        title = redact_sensitive(title)
+        message = redact_sensitive(message)
+        log_text = redact_sensitive(log_text)
+        if exit_code is not None and exit_code < 0:
+            try:
+                signal_name: Optional[str] = signal.Signals(-exit_code).name
+            except ValueError:
+                signal_name = f"SIG{-exit_code}"
+        else:
+            signal_name = None
+        if fatal:
+            if command is None and self._server is not None:
+                command = self._server.spawn_argv
+            report = write_crash_report(
+                kind,
+                f"{title}: {message}",
+                command=command,
+                exit_code=exit_code,
+                signal_name=signal_name,
+                phase=phase,
+                log_tail=log_text or read_log_tail(),
+                dsh_version=self.app.current_dsh_version,
+            )
+            self._last_crash_report = report
+            if hasattr(self, "_error_report_button"):
+                self._error_report_button.set_sensitive(report is not None)
+        self._error_plain = (title, message, log_text)
         self._spinner.stop()
         self._loading_spinner.stop()
         self._progress.hide()
@@ -1077,69 +2183,115 @@ class DesktopWindow(Gtk.ApplicationWindow):
     def _log_text(self) -> str:
         lines = list(self._server.tail) if self._server else []
         if not lines:
-            try:
-                lines = LOG_FILE.read_text(encoding="utf-8").splitlines()[-40:]
-            except OSError:
-                lines = []
-        return "\n".join(lines[-40:])
+            return read_log_tail()
+        return redact_sensitive("\n".join(lines[-40:]))
+
+    def copy_error_details(self) -> None:
+        title, message, log_text = self._error_plain
+        text = "\n\n".join(part for part in (title, message, log_text) if part)
+        if not text:
+            return
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(redact_sensitive(text), -1)
+        clipboard.store()
+        self._set_status(tr("status_details_copied"))
+
+    def open_crash_report(self) -> None:
+        report = self._last_crash_report
+        if report is None or not report.exists():
+            self._inform(tr("error_title_default"), tr("button_open_report"))
+            return
+        try:
+            Gtk.show_uri_on_window(self, report.as_uri(), Gdk.CURRENT_TIME)
+        except GLib.Error as exc:
+            log(f"cannot open crash report: {exc}")
 
     # -- dsh update check ------------------------------------------------
 
+    def _cancel_update_timer(self) -> None:
+        if self._update_timer is not None:
+            try:
+                GLib.source_remove(self._update_timer)
+            except Exception:
+                pass
+            self._update_timer = None
+
     def _schedule_update_checks(self) -> None:
-        if UPDATE_CHECK_DISABLED or self._shutting_down:
+        if self._shutting_down or UPDATE_CHECK_DISABLED:
             return
-        GLib.timeout_add_seconds(UPDATE_FIRST_CHECK_DELAY_SECONDS, self._auto_check)
+        if not self._update_config.get("auto_check", True):
+            return
+        self._cancel_update_timer()
+        self._update_timer = GLib.timeout_add_seconds(UPDATE_FIRST_CHECK_DELAY_SECONDS, self._auto_check)
+
+    def _schedule_next_check(self, failed: bool) -> None:
+        self._cancel_update_timer()
+        if self._shutting_down or UPDATE_CHECK_DISABLED:
+            return
+        if not self._update_config.get("auto_check", True):
+            return
+        self._update_base_delay, delay = next_update_delay(
+            self._update_base_delay, failed, self._update_config
+        )
+        self._update_timer = GLib.timeout_add_seconds(max(1, int(delay)), self._auto_check)
 
     def _auto_check(self) -> bool:
-        if not UPDATE_CHECK_DISABLED:
-            GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL_SECONDS, self._auto_check)
-        if not self._shutting_down and not self.options.attach:
-            self.check_updates(manual=False)
-        return False
-
-    def _post_update_check(self) -> bool:
-        self.check_updates(manual=False)
+        self._update_timer = None
+        if self._shutting_down or UPDATE_CHECK_DISABLED:
+            return False
+        if not self._update_config.get("auto_check", True):
+            return False
+        if self.options.attach:
+            self._schedule_next_check(False)
+            return False
+        if self._update_state in ("checking", "installing"):
+            return False
+        started = self.check_updates(manual=False)
+        if not started and self._update_state not in ("checking", "installing"):
+            self._schedule_next_check(False)
         return False
 
     def _on_update_bar_response(self, bar: Gtk.InfoBar, response_id: int) -> None:
         if response_id == UPDATE_RESPONSE_ID:
-            self.start_update()
+            if self._available_update:
+                self._confirm_update(*self._available_update)
         else:
             bar.set_revealed(False)
             if self._available_update:
                 self._dismissed_update = self._available_update[0]
 
-    def check_updates(self, manual: bool = False) -> None:
+    def check_updates(self, manual: bool = False) -> bool:
         if self._shutting_down:
-            return
+            return False
         if self.options.attach:
             if manual:
-                self._inform(
-                    "Проверка обновлений",
-                    "Приложение подключено к внешнему серверу dsh web, поэтому обновление недоступно.",
-                )
-            return
-        if self._checking_updates or self._updating:
+                self._inform(tr("update_check_title"), tr("update_check_attach"))
+            return False
+        if self._update_state in ("checking", "installing"):
             if manual:
-                self._set_status("Проверка уже выполняется…")
-            return
+                self._set_status(tr("status_check_in_progress"))
+            return False
         command = self.app.resolve_command()
         if command is None:
             if manual:
-                self._inform(
-                    "Проверка обновлений",
-                    "Сначала нужно найти исполняемый файл dsh — укажите путь в меню «Указать путь к dsh…».",
-                )
-            return
-        self._checking_updates = True
+                self._inform(tr("update_check_title"), tr("update_check_no_dsh"))
+            return False
+        self._update_state = "checking"
+        self._update_journal.append(
+            "check",
+            phase="checking",
+            operation="check",
+            currentVersion=self.app.current_dsh_version,
+        )
         if manual:
-            self._set_status("Проверка обновлений…")
+            self._set_status(tr("status_checking"))
         threading.Thread(
             target=self._update_check_worker,
             args=(command, manual),
             name="dsh-update-check",
             daemon=True,
         ).start()
+        return True
 
     def _update_check_worker(self, command: list[str], manual: bool) -> None:
         current = read_dsh_version(command)
@@ -1153,35 +2305,60 @@ class DesktopWindow(Gtk.ApplicationWindow):
         latest: Optional[str],
         error: Optional[str],
     ) -> bool:
-        self._checking_updates = False
         if self._shutting_down:
             return False
         if current:
             self.app.current_dsh_version = current
-
+        error_code = classify_update_error("check", error) if error else None
+        failed = bool(error) or not current or not latest
         update_found = bool(latest and current and is_newer_version(latest, current))
         if update_found:
+            self._update_state = "available"
             self._available_update = (latest, current)
             log(f"dsh update available: {latest} (installed {current})")
-            if latest != self._dismissed_update and not self._updating:
+            if latest != self._dismissed_update:
                 self._update_label.set_text(
-                    f"Доступно обновление DeepSeek Harness {latest} (установлена версия {current})."
+                    tr("update_bar_text", latest=latest, current=current)
                 )
                 self._update_button.set_sensitive(True)
-                self._update_button.set_label("Обновить")
+                self._update_button.set_label(tr("button_update"))
                 self._update_bar.set_revealed(True)
+            self._update_journal.append(
+                "check",
+                phase="available",
+                operation="check",
+                currentVersion=current,
+                targetVersion=latest,
+            )
         else:
             self._available_update = None
+            self._update_state = "error" if error else "idle"
             log(
                 "dsh update check: installed "
                 f"{current or '?'}, registry {latest or '?'}"
-                + (f", error: {error}" if error else "")
+                + (f", error: {redact_sensitive(error)}" if error else "")
             )
-            if not self._updating:
-                self._update_bar.set_revealed(False)
-
+            self._update_bar.set_revealed(False)
+            if error:
+                self._update_journal.append(
+                    "error",
+                    phase="error",
+                    operation="check",
+                    currentVersion=current,
+                    targetVersion=latest,
+                    errorCode=error_code or "unknown",
+                )
+            elif latest:
+                self._update_journal.append(
+                    "check",
+                    phase="idle",
+                    operation="check",
+                    currentVersion=current,
+                    targetVersion=latest,
+                )
         if manual:
-            self._show_check_result(update_found, current, latest, error)
+            self._show_check_result(update_found, current, latest, error, error_code)
+        self._schedule_next_check(failed)
         return False
 
     def _show_check_result(
@@ -1190,42 +2367,55 @@ class DesktopWindow(Gtk.ApplicationWindow):
         current: Optional[str],
         latest: Optional[str],
         error: Optional[str],
+        error_code: Optional[str] = None,
     ) -> None:
         if update_found:
-            self._ask_update(latest or "", current or "")
+            self._confirm_update(latest or "", current or "")
         elif error:
-            self._inform("Проверка обновлений", f"Не удалось проверить обновления: {error}")
+            summary = update_error_summary(error_code or classify_update_error("check", error))
+            detail = redact_sensitive(error or "").strip()
+            message = tr("update_check_failed", error=summary)
+            if detail and detail != summary:
+                message += f"\n\n{detail}"
+            self._inform(tr("update_check_title"), message)
         elif not current:
-            self._inform(
-                "Проверка обновлений",
-                "Не удалось определить установленную версию DeepSeek Harness.",
-            )
+            self._inform(tr("update_check_title"), tr("update_check_no_version"))
         else:
             self._inform(
-                "Проверка обновлений",
-                f"Обновлений нет: установлена версия {current}, в реестре — {latest}.",
+                tr("update_check_title"),
+                tr("update_check_no_update", current=current, latest=latest or "?"),
             )
 
-    def _ask_update(self, latest: str, current: str) -> None:
+    def _confirm_update(self, latest: str, current: str) -> None:
+        if self._update_state in ("checking", "installing"):
+            return
+        argv, note = build_update_command(self.app.resolve_command(), latest)
+        if argv is None:
+            self._inform(tr("update_manual_title"), note)
+            return
         dialog = Gtk.MessageDialog(
             transient_for=self,
             modal=True,
             message_type=Gtk.MessageType.INFO,
             buttons=Gtk.ButtonsType.NONE,
-            text="Доступно обновление DeepSeek Harness",
+            text=tr("update_available_title"),
         )
+        command_text = " ".join(shlex.quote(part) for part in argv)
         dialog.format_secondary_text(
-            f"Установлена версия {current}, доступна {latest}.\n"
-            "После обновления локальный сервер dsh web будет перезапущен."
+            tr("update_available_text", current=current, latest=latest)
+            + "\n\n"
+            + tr("update_command_label")
+            + "\n"
+            + command_text
         )
-        dialog.add_button("Позже", Gtk.ResponseType.CANCEL)
-        update_button = dialog.add_button("Обновить", Gtk.ResponseType.OK)
+        dialog.add_button(tr("button_later"), Gtk.ResponseType.CANCEL)
+        update_button = dialog.add_button(tr("button_update"), Gtk.ResponseType.OK)
         update_button.get_style_context().add_class("suggested-action")
         dialog.set_default_response(Gtk.ResponseType.OK)
         response = dialog.run()
         dialog.destroy()
         if response == Gtk.ResponseType.OK:
-            self.start_update()
+            self._begin_update(argv, latest, current)
 
     def _inform(self, title: str, message: str = "") -> None:
         dialog = Gtk.MessageDialog(
@@ -1236,23 +2426,27 @@ class DesktopWindow(Gtk.ApplicationWindow):
             text=title,
         )
         if message:
-            dialog.format_secondary_text(message)
+            dialog.format_secondary_text(redact_sensitive(message))
         dialog.run()
         dialog.destroy()
 
-    def start_update(self) -> None:
-        if self._updating or not self._available_update:
+    def _begin_update(self, argv: list[str], latest: str, current: str) -> None:
+        if self._update_state == "installing":
             return
-        latest, _current = self._available_update
-        argv, note = build_update_command(self.app.resolve_command(), latest)
-        if argv is None:
-            self._inform("Обновление вручную", note)
-            return
-        self._updating = True
+        self._update_state = "installing"
+        self._update_current_version = current
+        self._update_previous_command = self.app.resolve_command()
         self._update_button.set_sensitive(False)
-        self._update_button.set_label("Обновление…")
-        self._set_status(f"Обновление DeepSeek Harness до {latest}…")
-        log("update command: " + " ".join(shlex.quote(part) for part in argv))
+        self._update_button.set_label(tr("update_button_busy"))
+        self._set_status(tr("status_updating", version=latest))
+        log("update command: " + redact_sensitive(" ".join(shlex.quote(part) for part in argv)))
+        self._update_journal.append(
+            "installing",
+            phase="installing",
+            operation="install",
+            currentVersion=current,
+            targetVersion=latest,
+        )
         threading.Thread(
             target=self._update_worker,
             args=(argv, latest),
@@ -1291,31 +2485,48 @@ class DesktopWindow(Gtk.ApplicationWindow):
             except Exception:  # pragma: no cover - best effort on timeout
                 output = ""
             code = 124
-            output = (output or "") + "\nОбновление прервано по таймауту (20 минут)."
+            output = (output or "") + "\n" + tr("update_timeout")
         GLib.idle_add(self._update_finished, latest, code, output or "")
 
     def _update_finished(self, latest: str, code: int, output: str) -> bool:
-        self._updating = False
+        if self._shutting_down:
+            self._update_state = "idle"
+            return False
+        output = redact_sensitive(output or "")
+        tail = "\n".join(output.strip().splitlines()[-25:])
         if self._update_button is not None:
             self._update_button.set_sensitive(True)
-            self._update_button.set_label("Обновить")
-        if self._shutting_down:
-            return False
-        tail = "\n".join((output or "").strip().splitlines()[-25:])
+            self._update_button.set_label(tr("button_update"))
         if code != 0:
+            error_code = classify_update_error("install", output + f"\ncode {code}")
+            self._update_state = "error"
             log(f"dsh update failed (code {code}): {tail[:600]}")
-            self._set_status("Ошибка обновления")
+            self._set_status(tr("status_update_failed"))
+            self._update_journal.append(
+                "error",
+                phase="error",
+                operation="install",
+                currentVersion=self._update_current_version,
+                targetVersion=latest,
+                errorCode=error_code,
+            )
             self._inform(
-                "Не удалось обновить DeepSeek Harness",
-                f"Команда завершилась с кодом {code}. Подробности — в журнале приложения."
+                tr("update_failed_title"),
+                update_error_summary(error_code)
+                + "\n\n"
+                + tr("update_failed_text", code=code)
                 + (f"\n\n{tail}" if tail else ""),
             )
+            if self._update_current_version:
+                self._available_update = (latest, self._update_current_version)
+            self._schedule_next_check(False)
             return False
 
-        log(f"dsh updated to {latest}")
-        previous = self.app.resolve_command()
-        self.app.current_dsh_version = latest
+        previous = self._update_previous_command or self.app.resolve_command()
+        self.app.current_dsh_version = None
         self.app.invalidate_command()
+        command = self.app.resolve_command()
+        actual = read_dsh_version(command) if command else None
         if previous:
             try:
                 previous_path = Path(previous[0]).expanduser().resolve()
@@ -1325,13 +2536,50 @@ class DesktopWindow(Gtk.ApplicationWindow):
                 updated = find_updated_npx_command(latest)
                 if updated:
                     self.app.adopt_command(updated)
+                    command = updated
+                    actual = read_dsh_version(command)
+        if command:
+            self.app.current_dsh_version = actual or None
+        if actual != latest:
+            self._update_state = "error"
+            log(f"dsh update version mismatch: installed {actual or '?'}, expected {latest}")
+            self._set_status(tr("status_update_failed"))
+            self._update_journal.append(
+                "error",
+                phase="error",
+                operation="install",
+                currentVersion=actual,
+                targetVersion=latest,
+                errorCode="version-mismatch",
+            )
+            self._inform(
+                tr("update_failed_title"),
+                tr("update_version_mismatch", actual=actual or "?", expected=latest)
+                + "\n\n"
+                + update_error_summary("version-mismatch"),
+            )
+            if self._update_current_version:
+                self._available_update = (latest, self._update_current_version)
+            self._schedule_next_check(False)
+            return False
+
+        self._update_state = "idle"
+        log(f"dsh updated to {latest}")
+        self._update_journal.append(
+            "done",
+            phase="done",
+            operation="install",
+            currentVersion=latest,
+            targetVersion=latest,
+        )
         self._available_update = None
         self._dismissed_update = None
         self._update_bar.set_revealed(False)
-        self._set_status(f"Обновлено до {latest}")
+        self._set_status(tr("status_updated", version=latest))
         self._stop_server()
         self.start_server()
-        GLib.timeout_add_seconds(8, self._post_update_check)
+        self._cancel_update_timer()
+        self._update_timer = GLib.timeout_add_seconds(8, self._auto_check)
         return False
 
     def reload(self) -> None:
@@ -1359,7 +2607,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
             self._progress.hide()
             uri = view.get_uri() or ""
             if uri.startswith(("http://", "https://")):
-                self._set_status("Готово")
+                self._set_status(tr("status_ready"))
                 view.grab_focus()
         elif event == WebKit2.LoadEvent.REDIRECTED:
             self._progress.set_fraction(0.35)
@@ -1378,11 +2626,12 @@ class DesktopWindow(Gtk.ApplicationWindow):
         if self._shutting_down or error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED):
             return False
         log(f"load failed for {uri}: {error.message}")
-        self._set_status("Ошибка загрузки")
+        self._set_status(tr("status_load_failed"))
         self._show_error(
-            "Не удалось открыть страницу",
-            f"Адрес: {uri}\n{error.message}\n\nЕсли сервер уже остановлен, нажмите «Повторить».",
+            tr("error_load_title"),
+            tr("error_load_message", uri=uri, detail=error.message),
             self._log_text(),
+            kind="load-failed",
         )
         return False
 
@@ -1391,12 +2640,12 @@ class DesktopWindow(Gtk.ApplicationWindow):
             return
         log(f"web process terminated: {getattr(reason, 'value_nick', reason)}")
         if reason == WebKit2.WebProcessTerminationReason.CRASHED:
-            self._set_status("Сбой WebKit")
+            self._set_status(tr("status_webkit_crashed"))
             self._show_error(
-                "Процесс отображения аварийно завершился",
-                "WebKit перестал отвечать. Сервер dsh web продолжает работать — "
-                "нажмите «Повторить», чтобы открыть интерфейс заново.",
+                tr("error_web_process_title"),
+                tr("error_web_process_message"),
                 self._log_text(),
+                kind="web-process",
             )
 
     def _on_progress(self, view: WebKit2.WebView, _param) -> None:
@@ -1414,33 +2663,40 @@ class DesktopWindow(Gtk.ApplicationWindow):
         port = parsed.port or (443 if scheme == "https" else 80)
         return f"{scheme}://{host}:{port}"
 
-    def _is_external(self, uri: str) -> bool:
-        if not uri:
-            return False
-        if uri.startswith(("about:", "data:", "blob:", "file:")):
-            return False
-        if self._origin is None:
-            return uri.startswith(("http://", "https://"))
-        return self._origin_of(uri) != self._origin
-
     # -- navigation and web integration ---------------------------------
 
     def _on_decide_policy(self, view, decision, decision_type) -> bool:
-        if decision_type in (
-            WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
-            WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION,
-        ):
+        if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
             action = decision.get_navigation_action()
             uri = action.get_request().get_uri() or ""
-            if self._is_external(uri):
+            if uri.startswith(("http://", "https://", "mailto:")):
+                self.open_external(uri)
+            decision.ignore()
+            return True
+        if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            action = decision.get_navigation_action()
+            uri = action.get_request().get_uri() or ""
+            if not uri or uri.startswith("about:"):
+                return False
+            if uri.startswith(("http://", "https://")):
+                if self._origin is not None and self._origin_of(uri) == self._origin:
+                    return False
                 self.open_external(uri)
                 decision.ignore()
                 return True
+            if uri.startswith("mailto:"):
+                self.open_external(uri)
+                decision.ignore()
+                return True
+            # file:, data:, blob:, javascript: and unknown schemes are not
+            # allowed as top-level navigation targets.
+            decision.ignore()
+            return True
         return False
 
     def _on_create(self, view, action):
         uri = action.get_request().get_uri() or ""
-        if uri:
+        if uri.startswith(("http://", "https://", "mailto:")):
             self.open_external(uri)
         return None
 
@@ -1449,20 +2705,32 @@ class DesktopWindow(Gtk.ApplicationWindow):
         try:
             uri = request.get_origin() or ""
         except AttributeError:
-            uri = ""
-        if self._origin and uri and self._origin_of(uri) == self._origin:
-            request.allow()
-        else:
-            request.deny()
+            try:
+                uri = view.get_uri() or ""
+            except Exception:
+                uri = ""
+        origin_ok = bool(self._origin and uri and self._origin_of(uri) == self._origin)
+        if isinstance(request, WebKit2.UserMediaPermissionRequest):
+            try:
+                audio = bool(request.get_property("is-for-audio-device"))
+                video = bool(request.get_property("is-for-video-device"))
+            except Exception:
+                audio, video = False, True
+            if origin_ok and audio and not video:
+                request.allow()
+                return True
+        request.deny()
         return True
 
     def _on_file_chooser(self, view, request) -> bool:
         dialog = Gtk.FileChooserDialog(
-            title="Выберите файлы",
+            title=tr("file_chooser_title"),
             parent=self,
             action=Gtk.FileChooserAction.OPEN,
         )
-        dialog.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Открыть", Gtk.ResponseType.ACCEPT)
+        dialog.add_buttons(
+            tr("button_cancel"), Gtk.ResponseType.CANCEL, tr("button_open"), Gtk.ResponseType.ACCEPT
+        )
         dialog.set_select_multiple(request.get_select_multiple())
         try:
             response = dialog.run()
@@ -1475,21 +2743,72 @@ class DesktopWindow(Gtk.ApplicationWindow):
         return True
 
     def _on_download_started(self, _context, download) -> None:
+        suggested = sanitize_filename(download.get_suggested_filename() or "download")
         dialog = Gtk.FileChooserDialog(
-            title="Сохранить файл",
+            title=tr("download_title"),
             parent=self,
             action=Gtk.FileChooserAction.SAVE,
         )
         dialog.set_do_overwrite_confirmation(True)
-        dialog.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Сохранить", Gtk.ResponseType.ACCEPT)
-        dialog.set_current_name(download.get_suggested_filename() or "download")
+        dialog.add_buttons(
+            tr("button_cancel"), Gtk.ResponseType.CANCEL, tr("button_save"), Gtk.ResponseType.ACCEPT
+        )
+        dialog.set_current_name(suggested)
         try:
             if dialog.run() == Gtk.ResponseType.ACCEPT:
-                download.set_destination(Gio.File.new_for_path(dialog.get_filename()))
+                destination = dialog.get_filename()
+                if destination and os.path.islink(destination):
+                    self._inform(tr("download_title"), tr("download_symlink_error"))
+                    download.cancel()
+                    return
+                if destination:
+                    existed_before = os.path.lexists(destination)
+                    self._download_paths[id(download)] = (Path(destination), existed_before)
+                    connected = False
+                    try:
+                        download.connect("finished", self._on_download_finished)
+                        connected = True
+                    except Exception as exc:
+                        log(f"download finished signal unavailable: {exc}")
+                    download.set_destination(Gio.File.new_for_path(destination))
+                    if connected:
+                        timer = GLib.timeout_add_seconds(300, self._on_download_timeout, download)
+                        self._download_timers[id(download)] = timer
+                else:
+                    download.cancel()
             else:
                 download.cancel()
         finally:
             dialog.destroy()
+
+    def _on_download_finished(self, *args) -> None:
+        download = args[0] if args else None
+        if download is None:
+            return
+        self._download_paths.pop(id(download), None)
+        timer = self._download_timers.pop(id(download), None)
+        if timer is not None:
+            try:
+                GLib.source_remove(timer)
+            except Exception:
+                pass
+
+    def _on_download_timeout(self, download) -> bool:
+        self._download_timers.pop(id(download), None)
+        saved = self._download_paths.pop(id(download), None)
+        try:
+            download.cancel()
+        except Exception:
+            pass
+        if saved is not None:
+            path, existed_before = saved
+            if not existed_before:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        log("download timed out and was cancelled")
+        return False
 
     def open_external(self, uri: str) -> None:
         if not uri.startswith(("http://", "https://", "mailto:")):
@@ -1517,7 +2836,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(url, -1)
         clipboard.store()
-        self._set_status("Адрес скопирован")
+        self._set_status(tr("status_address_copied"))
 
     def open_in_browser(self) -> None:
         url = self.authenticated_url()
@@ -1548,6 +2867,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
     def _on_delete(self, *_args) -> bool:
         if self.options.snapshot and not self._snapshot_done:
             self._take_snapshot()
+        self._cancel_update_timer()
         self._save_geometry()
         self._stop_server()
         return False
@@ -1585,6 +2905,163 @@ class DesktopWindow(Gtk.ApplicationWindow):
         return False
 
 
+def same_command(left: str, right: str) -> bool:
+    return os.path.normpath(left) == os.path.normpath(right)
+
+
+def ensure_command_launcher() -> Optional[Path]:
+    """Create the stable app-owned launcher used by the managed dsh link."""
+    launcher = PKG_DIR / "bin" / "dsh"
+    if launcher.is_file() and os.access(launcher, os.X_OK):
+        return launcher
+    if launcher.exists() or launcher.is_symlink():
+        return None
+    python = sys.executable or shutil.which("python3") or "python3"
+    script = (
+        "#!/bin/sh\n"
+        "# Managed by DSH Desktop: run the dsh selected by the desktop settings.\n"
+        "set -e\n"
+        "launcher=$0\n"
+        'while [ -L "$launcher" ]; do\n'
+        '  directory=$(CDPATH= cd -- "$(dirname -- "$launcher")" && pwd -P)\n'
+        '  target=$(readlink "$launcher")\n'
+        '  case "$target" in\n'
+        "    /*) launcher=$target ;;\n"
+        "    *) launcher=$directory/$target ;;\n"
+        "  esac\n"
+        "done\n"
+        'app_dir=$(CDPATH= cd -- "$(dirname -- "$launcher")/.." && pwd -P)\n'
+        f"exec {shlex.quote(python)} \"$app_dir/dsh_desktop.py\" --exec-dsh \"$@\"\n"
+    )
+    try:
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        temp = launcher.with_name(f"{launcher.name}.{os.getpid()}.tmp")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(script)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp, 0o755)
+            os.replace(temp, launcher)
+        except Exception:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+        return launcher
+    except OSError as exc:
+        log(f"cannot create dsh launcher: {exc}")
+        return None
+
+
+def resolve_command_directory(options: Options, settings: Settings) -> Path:
+    value: Optional[str] = options.command_dir
+    if not value and isinstance(settings.command, dict):
+        stored = settings.command.get("directory")
+        if isinstance(stored, str):
+            value = stored
+    if value:
+        directory = Path(value).expanduser()
+        return directory if directory.is_absolute() else Path.cwd() / directory
+    return Path.home() / ".local" / "bin"
+
+
+def manage_command_state(directory: Path, launcher: Path) -> dict:
+    destination = Path(directory).expanduser() / "dsh"
+    state = cmdman.inspect_command(destination, launcher)
+    active = _which_via_login_shell("dsh") or shutil.which("dsh")
+    if active:
+        state["activeCommand"] = active
+    return state
+
+
+def command_error_message(error: Optional[BaseException]) -> str:
+    if isinstance(error, cmdman.CommandInstallationError):
+        if error.code == "ESTALE":
+            return tr("command_stale")
+        if error.code == "EOWNERSHIP":
+            return tr("command_ownership")
+        if error.code == "EBUSY":
+            return tr("command_busy")
+        if error.code == "ENOENT":
+            return tr("command_launcher_unavailable")
+        return tr("command_error", error=str(error))
+    if error is None:
+        return tr("err_unknown")
+    return tr("command_error", error=str(error))
+
+
+def run_manage_command(options: Options, settings: Settings) -> int:
+    action = options.manage_command
+    if action not in ("inspect", "install", "repair", "remove"):
+        print(json.dumps({"ok": False, "code": "EINVAL", "message": "invalid command operation"}))
+        return 2
+    launcher = ensure_command_launcher()
+    if launcher is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": "ENOENT",
+                    "message": tr("command_launcher_unavailable"),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    directory = resolve_command_directory(options, settings)
+    destination = directory / "dsh"
+    try:
+        if action == "inspect":
+            state = manage_command_state(directory, launcher)
+        else:
+            expected = options.expected or ""
+            if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise cmdman.CommandInstallationError("EINVAL", "Missing command confirmation.")
+            if action in ("install", "repair"):
+                cmdman.install_command(destination, launcher, expected)
+            else:
+                cmdman.remove_command(destination, launcher, expected)
+            state = manage_command_state(directory, launcher)
+    except cmdman.CommandInstallationError as exc:
+        print(
+            json.dumps(
+                {"ok": False, "code": exc.code, "message": str(exc)},
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"ok": False, "code": "EIO", "message": str(exc)},
+                ensure_ascii=False,
+            )
+        )
+        return 1
+    print(json.dumps(state, ensure_ascii=False))
+    return 0
+
+
+def exec_dsh_command(arguments: list[str]) -> int:
+    settings = Settings.load()
+    set_locale(settings.locale)
+    command, notes = resolve_dsh_command(None, settings.dsh_command)
+    if command is None:
+        print(tr("error_missing_dsh_message"), file=sys.stderr)
+        for note in notes:
+            print(note, file=sys.stderr)
+        return 127
+    argv = [*command, *arguments]
+    try:
+        os.execvp(argv[0], argv)
+    except OSError as exc:
+        print(f"dsh: {exc}", file=sys.stderr)
+        return 127
+
+
 # --------------------------------------------------------------------------
 # application
 # --------------------------------------------------------------------------
@@ -1596,6 +3073,7 @@ class DesktopApp(Gtk.Application):
     def __init__(self) -> None:
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.settings = Settings.load()
+        set_locale(self.settings.locale)
         self.options = Options()
         self.window: Optional[DesktopWindow] = None
         self.shutting_down = False
@@ -1604,6 +3082,7 @@ class DesktopApp(Gtk.Application):
         self.current_dsh_version: Optional[str] = None
         self._menu: Optional[Gio.Menu] = None
         self._login_path: Optional[str] = None
+        self._command_busy = False
 
     # -- startup ---------------------------------------------------------
 
@@ -1624,21 +3103,22 @@ class DesktopApp(Gtk.Application):
         if self._menu is not None:
             return self._menu
         menu = Gio.Menu()
-        menu.append("Перезагрузить страницу", "app.reload")
-        menu.append("Перезапустить сервер", "app.restart")
-        menu.append("Открыть в браузере", "app.open-browser")
-        menu.append("Скопировать адрес", "app.copy-url")
+        menu.append(tr("menu_reload"), "app.reload")
+        menu.append(tr("menu_restart"), "app.restart")
+        menu.append(tr("menu_open_browser"), "app.open-browser")
+        menu.append(tr("menu_copy_url"), "app.copy-url")
         zoom = Gio.Menu()
-        zoom.append("Увеличить", "app.zoom-in")
-        zoom.append("Уменьшить", "app.zoom-out")
-        zoom.append("Сбросить", "app.zoom-reset")
-        menu.append_submenu("Масштаб", zoom)
-        menu.append("Инструменты разработчика", "app.devtools")
-        menu.append("Указать путь к dsh…", "app.locate-dsh")
-        menu.append("Проверить обновления", "app.check-updates")
-        menu.append("Журнал приложения", "app.open-log")
-        menu.append("О программе", "app.about")
-        menu.append("Выход", "app.quit")
+        zoom.append(tr("menu_zoom_in"), "app.zoom-in")
+        zoom.append(tr("menu_zoom_out"), "app.zoom-out")
+        zoom.append(tr("menu_zoom_reset"), "app.zoom-reset")
+        menu.append_submenu(tr("menu_zoom"), zoom)
+        menu.append(tr("menu_devtools"), "app.devtools")
+        menu.append(tr("menu_manage_command"), "app.manage-command")
+        menu.append(tr("menu_locate_dsh"), "app.locate-dsh")
+        menu.append(tr("menu_check_updates"), "app.check-updates")
+        menu.append(tr("menu_open_log"), "app.open-log")
+        menu.append(tr("menu_about"), "app.about")
+        menu.append(tr("menu_quit"), "app.quit")
         self._menu = menu
         return menu
 
@@ -1659,6 +3139,7 @@ class DesktopApp(Gtk.Application):
         add("zoom-reset", self._zoom_reset, ["<Primary>0"])
         add("devtools", lambda: self.window and self.window.toggle_devtools(), ["F12"])
         add("fullscreen", lambda: self.window and self.window.toggle_fullscreen(), ["F11"])
+        add("manage-command", self.manage_command)
         add("locate-dsh", lambda: self.window and self.locate_dsh(self.window))
         add("check-updates", lambda: self.window and self.window.check_updates(manual=True))
         add("open-log", lambda: self.window and self.window.open_log())
@@ -1668,15 +3149,36 @@ class DesktopApp(Gtk.Application):
     # -- activation ------------------------------------------------------
 
     def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        global VERBOSE
         argv = command_line.get_arguments()
+        raw_arguments = list(argv[1:])
+        filtered: list[str] = []
+        focus_only = False
+        for argument in raw_arguments:
+            if argument.startswith("dsh://"):
+                if argument.rstrip("/") == "dsh://open":
+                    focus_only = True
+                continue
+            filtered.append(argument)
+        if focus_only:
+            try:
+                options = parse_args(filtered)
+            except SystemExit as exc:
+                return int(exc.code or 0)
+            if options.verbose:
+                VERBOSE = True
+            self.options = options
+            self.activate()
+            if self.window is not None:
+                self.window.present()
+            return 0
         try:
-            options = parse_args(list(argv[1:]))
+            options = parse_args(filtered)
         except SystemExit as exc:
             code = int(exc.code or 0)
             if self.window is None:
                 GLib.idle_add(self.quit)
             return code
-        global VERBOSE
         if options.verbose:
             VERBOSE = True
         self.options = options
@@ -1697,6 +3199,7 @@ class DesktopApp(Gtk.Application):
     def do_shutdown(self) -> None:
         self.shutting_down = True
         if self.window is not None:
+            self.window._cancel_update_timer()
             self.window._save_geometry()
             self.window._stop_server()
         Gtk.Application.do_shutdown(self)
@@ -1754,15 +3257,237 @@ class DesktopApp(Gtk.Application):
             return max(0, min(65535, self.options.port))
         return self.settings.preferred_port
 
+    # -- dsh command management ------------------------------------------
+
+    def _command_directory(self) -> Path:
+        value: Optional[str] = self.options.command_dir
+        if not value:
+            settings_command = self.settings.command if isinstance(self.settings.command, dict) else {}
+            value = settings_command.get("directory")
+        if value:
+            return Path(value).expanduser().absolute().parent / Path(value).name
+        return Path.home() / ".local" / "bin"
+
+    def manage_command(self) -> None:
+        if self._command_busy or self.window is None:
+            return
+        launcher = ensure_command_launcher()
+        if launcher is None:
+            self.window._inform(
+                tr("command_dialog_title"),
+                tr("command_error", error=tr("command_launcher_unavailable")),
+            )
+            return
+        directory = self._command_directory()
+        self._command_busy = True
+        threading.Thread(
+            target=self._command_inspect_worker,
+            args=(directory, launcher),
+            name="dsh-command-inspect",
+            daemon=True,
+        ).start()
+
+    def _command_inspect_worker(self, directory: Path, launcher: Path) -> None:
+        try:
+            state = manage_command_state(directory, launcher)
+            error: Optional[BaseException] = None
+        except Exception as exc:
+            state = None
+            error = exc
+        GLib.idle_add(self._command_inspect_finished, directory, launcher, state, error)
+
+    def _command_inspect_finished(
+        self,
+        directory: Path,
+        launcher: Path,
+        state: Optional[dict],
+        error: Optional[BaseException],
+    ) -> bool:
+        self._command_busy = False
+        window = self.window
+        if window is None:
+            return False
+        if error is not None or state is None:
+            window._inform(
+                tr("command_dialog_title"),
+                tr("command_error", error=command_error_message(error)),
+            )
+            return False
+        action = self._present_command_dialog(window, state)
+        if action is None:
+            return False
+        if action in ("install", "repair"):
+            active = state.get("activeCommand")
+            destination = state.get("destination", "")
+            owned_selection = bool(state.get("managed")) and (
+                not active or same_command(str(active), destination)
+            )
+            if state.get("selectionUnknown") or (
+                not owned_selection and (state.get("occupied") or active)
+            ):
+                if not self._confirm_command_switch(window, state):
+                    return False
+        self._start_command_operation(directory, launcher, action, str(state.get("fingerprint", "")))
+        return False
+
+    def _present_command_dialog(self, window: "DesktopWindow", state: dict) -> Optional[str]:
+        managed = bool(state.get("managed"))
+        available = bool(state.get("available"))
+        if managed:
+            text = tr("command_status_installed") if available else tr("command_status_broken")
+        else:
+            text = tr("command_status_not_installed")
+        lines = [
+            tr("command_location", path=state.get("destination", "")),
+            tr("command_launcher", path=state.get("target") or state.get("launcher", "")),
+        ]
+        active = state.get("activeCommand")
+        if active:
+            lines.append(tr("command_selected", path=active))
+        if active and not same_command(str(active), str(state.get("destination", ""))):
+            lines.append(tr("command_shadowed"))
+        if state.get("backup"):
+            lines.append(tr("command_backup_kept", path=state["backup"]))
+        if state.get("selectionUnknown"):
+            lines.append(tr("command_selection_unknown"))
+        dialog = Gtk.MessageDialog(
+            transient_for=window,
+            modal=True,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.NONE,
+            text=text,
+        )
+        dialog.format_secondary_text("\n\n".join(lines))
+        response_close = 1
+        response_install = 2
+        response_repair = 3
+        response_remove = 4
+        response_cancel = 5
+        if managed:
+            dialog.add_button(tr("button_close"), response_close)
+            dialog.add_button(tr("button_repair"), response_repair)
+            dialog.add_button(tr("button_remove"), response_remove)
+            dialog.set_default_response(response_close)
+        else:
+            dialog.add_button(tr("button_cancel"), response_cancel)
+            install_button = dialog.add_button(tr("button_install"), response_install)
+            install_button.get_style_context().add_class("suggested-action")
+            dialog.set_default_response(response_install)
+        response = dialog.run()
+        dialog.destroy()
+        if managed:
+            if response == response_repair:
+                return "repair"
+            if response == response_remove:
+                return "remove"
+            return None
+        if response == response_install:
+            return "install"
+        return None
+
+    def _confirm_command_switch(self, window: "DesktopWindow", state: dict) -> bool:
+        active = state.get("activeCommand")
+        selected = active or state.get("destination", "")
+        dialog = Gtk.MessageDialog(
+            transient_for=window,
+            modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.NONE,
+            text=tr("command_switch_title"),
+        )
+        dialog.format_secondary_text(
+            tr("command_switch_message", selected=selected) + "\n\n" + tr("command_preserve")
+        )
+        dialog.add_button(tr("button_cancel"), Gtk.ResponseType.CANCEL)
+        continue_button = dialog.add_button(tr("button_continue"), Gtk.ResponseType.OK)
+        continue_button.get_style_context().add_class("suggested-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        return response == Gtk.ResponseType.OK
+
+    def _start_command_operation(
+        self,
+        directory: Path,
+        launcher: Path,
+        action: str,
+        expected: str,
+    ) -> None:
+        if self._command_busy or not expected:
+            return
+        self._command_busy = True
+        threading.Thread(
+            target=self._command_mutate_worker,
+            args=(directory, launcher, action, expected),
+            name="dsh-command-mutate",
+            daemon=True,
+        ).start()
+
+    def _command_mutate_worker(
+        self,
+        directory: Path,
+        launcher: Path,
+        action: str,
+        expected: str,
+    ) -> None:
+        destination = directory / "dsh"
+        try:
+            if action == "remove":
+                cmdman.remove_command(destination, launcher, expected)
+            else:
+                cmdman.install_command(destination, launcher, expected)
+            state = manage_command_state(directory, launcher)
+            error: Optional[BaseException] = None
+        except Exception as exc:
+            state = None
+            error = exc
+        GLib.idle_add(self._command_mutate_finished, action, state, error)
+
+    def _command_mutate_finished(
+        self,
+        action: str,
+        state: Optional[dict],
+        error: Optional[BaseException],
+    ) -> bool:
+        self._command_busy = False
+        window = self.window
+        if window is None:
+            return False
+        if error is not None or state is None:
+            window._inform(
+                tr("command_dialog_title"),
+                tr("command_failed") + "\n\n" + command_error_message(error),
+            )
+            return False
+        if action == "remove":
+            message = tr("command_removed")
+            if state.get("occupied") and not state.get("managed"):
+                message += "\n\n" + tr("command_restored")
+        else:
+            message = tr("command_installed")
+            if state.get("backup"):
+                message += "\n\n" + tr("command_backup_kept", path=state["backup"])
+        active = state.get("activeCommand")
+        if (
+            state.get("managed")
+            and active
+            and not same_command(str(active), str(state.get("destination", "")))
+        ):
+            message += "\n\n" + tr("command_shadowed_after", path=active)
+        window._inform(tr("command_dialog_title"), message)
+        return False
+
     # -- dialogs ---------------------------------------------------------
 
     def locate_dsh(self, parent: Optional[Gtk.Window]) -> None:
         dialog = Gtk.FileChooserDialog(
-            title="Укажите исполняемый файл dsh",
+            title=tr("menu_locate_dsh"),
             parent=parent,
             action=Gtk.FileChooserAction.OPEN,
         )
-        dialog.add_buttons("Отмена", Gtk.ResponseType.CANCEL, "Выбрать", Gtk.ResponseType.ACCEPT)
+        dialog.add_buttons(
+            tr("button_cancel"), Gtk.ResponseType.CANCEL, tr("button_choose"), Gtk.ResponseType.ACCEPT
+        )
         try:
             if dialog.run() != Gtk.ResponseType.ACCEPT:
                 return
@@ -1783,7 +3508,7 @@ class DesktopApp(Gtk.Application):
             modal=True,
             program_name=APP_NAME,
             version=APP_VERSION,
-            comments=APP_SUMMARY + "\n\nЗапускает локальный сервер dsh web и показывает его интерфейс.",
+            comments=tr("app_summary") + "\n\n" + tr("about_comment"),
             website=APP_URL,
             logo_icon_name="dsh-desktop",
             license_type=Gtk.License.MIT,
@@ -1799,13 +3524,39 @@ class DesktopApp(Gtk.Application):
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    global VERBOSE
     argv = list(sys.argv[1:] if argv is None else argv)
     # WebKit's DMA-BUF renderer is broken on a number of Wayland drivers.
     # Users can force the cairo path with DSH_DESKTOP_NO_DMABUF=1.
     if os.environ.get("DSH_DESKTOP_NO_DMABUF") == "1":
         os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
 
+    if "--exec-dsh" in argv:
+        index = argv.index("--exec-dsh")
+        return exec_dsh_command(argv[index + 1 :])
+
+    if any(
+        argument == "--manage-command"
+        or argument.startswith("--manage-command=")
+        or argument == "--print-crash-dir"
+        for argument in argv
+    ):
+        try:
+            options = parse_args(argv)
+        except SystemExit as exc:
+            return int(exc.code or 0)
+        if options.verbose:
+            VERBOSE = True
+        settings = Settings.load()
+        set_locale(settings.locale)
+        if options.print_crash_dir:
+            print(CRASH_DIR)
+            return 0
+        return run_manage_command(options, settings)
+
     if any(arg in ("-h", "--help", "--version") for arg in argv):
+        settings = Settings.load()
+        set_locale(settings.locale)
         parse_args(argv)  # prints the requested text and exits
 
     GLib.set_prgname(APP_ID)

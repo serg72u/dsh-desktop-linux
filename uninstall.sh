@@ -50,6 +50,15 @@ DESKTOP_DIR="$PREFIX/share/applications"
 ICON_ROOT="$PREFIX/share/icons/hicolor"
 
 echo "==> Удаление DeepSeek Harness Desktop"
+# Remove only the managed dsh command (and restore a previous command if we
+# replaced one) before deleting the application files it points to.
+if [ -f "$APP_DIR/dsh_desktop.py" ] && command -v python3 >/dev/null 2>&1; then
+    STATE_JSON="$(python3 "$APP_DIR/dsh_desktop.py" --manage-command inspect 2>/dev/null || true)"
+    FP="$(printf '%s' "$STATE_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("fingerprint",""))' 2>/dev/null || true)"
+    if [ -n "$FP" ]; then
+        python3 "$APP_DIR/dsh_desktop.py" --manage-command remove --expected "$FP" >/dev/null 2>&1 || true
+    fi
+fi
 rm -f "$BIN_DIR/dsh-desktop"
 rm -f "$DESKTOP_DIR/ai.deepseek.dsh.Desktop.desktop"
 rm -rf "$APP_DIR"
