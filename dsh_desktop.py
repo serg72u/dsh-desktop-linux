@@ -2791,7 +2791,27 @@ class DesktopWindow(Gtk.ApplicationWindow):
         return True
 
     def _on_download_started(self, _context, download) -> None:
-        suggested = sanitize_filename(download.get_suggested_filename() or "download")
+        log("download started")
+        try:
+            download.connect("decide-destination", self._on_download_decide)
+        except Exception as exc:
+            log(f"download decide-destination signal unavailable: {exc}")
+
+    def _on_download_decide(self, download, suggested_filename=None, *_args) -> bool:
+        suggested_raw = suggested_filename or ""
+        if not suggested_raw:
+            try:
+                response = download.get_response()
+                if response is not None:
+                    suggested_raw = response.get_suggested_filename() or ""
+            except Exception as exc:
+                log(f"download response unavailable: {exc}")
+        if not suggested_raw:
+            try:
+                suggested_raw = Path(urlsplit(download.get_request().get_uri() or "").path).name
+            except Exception:
+                suggested_raw = ""
+        suggested = sanitize_filename(suggested_raw or "download")
         dialog = Gtk.FileChooserDialog(
             title=tr("download_title"),
             parent=self,
@@ -2808,7 +2828,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
                 if destination and os.path.islink(destination):
                     self._inform(tr("download_title"), tr("download_symlink_error"))
                     download.cancel()
-                    return
+                    return True
                 if destination:
                     existed_before = os.path.lexists(destination)
                     self._download_paths[id(download)] = (Path(destination), existed_before)
@@ -2818,7 +2838,9 @@ class DesktopWindow(Gtk.ApplicationWindow):
                         connected = True
                     except Exception as exc:
                         log(f"download finished signal unavailable: {exc}")
-                    download.set_destination(Gio.File.new_for_path(destination))
+                    # WebKitDownload.set_destination expects a filesystem path string.
+                    download.set_destination(destination)
+                    log(f"download destination: {destination}")
                     if connected:
                         timer = GLib.timeout_add_seconds(300, self._on_download_timeout, download)
                         self._download_timers[id(download)] = timer
@@ -2828,11 +2850,16 @@ class DesktopWindow(Gtk.ApplicationWindow):
                 download.cancel()
         finally:
             dialog.destroy()
+        return True
 
     def _on_download_finished(self, *args) -> None:
         download = args[0] if args else None
         if download is None:
             return
+        try:
+            log(f"download finished: {download.get_destination()}")
+        except Exception:
+            log("download finished")
         self._download_paths.pop(id(download), None)
         timer = self._download_timers.pop(id(download), None)
         if timer is not None:
