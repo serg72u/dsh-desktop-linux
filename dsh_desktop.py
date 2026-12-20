@@ -43,6 +43,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Deque, Iterable, Optional
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import gi
@@ -123,6 +124,11 @@ THEME_OBSERVER_JS = r"""
 
 DSH_PACKAGE = "@deepseek-ai/dsh"
 DSH_REGISTRY_LATEST_URL = "https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest"
+DSH_REGISTRY_BASE_URL = "https://registry.npmjs.org/@deepseek-ai%2Fdsh"
+UPDATE_CHANNEL_TAGS = {
+    "stable": ("latest",),
+    "nightly": ("nightly", "next"),
+}
 UPDATE_FIRST_CHECK_DELAY_SECONDS = 4
 UPDATE_DEFAULT_INTERVAL_SECONDS = 6 * 60 * 60
 UPDATE_DEFAULT_MAX_BACKOFF_SECONDS = 24 * 60 * 60
@@ -280,6 +286,19 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings_language_en": "English",
         "settings_language_note": "Язык интерфейса применится после перезапуска приложения.",
         "settings_apply": "Применить",
+        "settings_command_dir": "Каталог команды dsh",
+        "settings_command_choose": "Выбрать…",
+        "settings_command_reset": "По умолчанию",
+        "settings_command_default": "По умолчанию: {path}",
+        "settings_command_not_in_path": "Каталог {path} не входит в PATH — команда dsh не будет найдена в новом терминале.",
+        "command_dir_dialog_title": "Выберите каталог для команды dsh",
+        "settings_update_channel": "Канал обновлений",
+        "settings_channel_stable": "Стабильный (latest)",
+        "settings_channel_nightly": "Ночной (nightly/next)",
+        "settings_channel_note": "Ночной канал может содержать нестабильные сборки и включается только после подтверждения.",
+        "settings_nightly_title": "Включить ночной канал?",
+        "settings_nightly_text": "Ночные обновления могут быть нестабильными. Включить канал nightly?",
+        "settings_channel_unavailable": "Канал {channel} недоступен в источнике обновлений: {detail}",
         "tray_open": "Открыть",
         "tray_quit": "Выйти",
         "tray_unavailable_title": "Трей недоступен",
@@ -443,6 +462,19 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings_language_en": "English",
         "settings_language_note": "The interface language will apply after the application restarts.",
         "settings_apply": "Apply",
+        "settings_command_dir": "dsh command directory",
+        "settings_command_choose": "Choose…",
+        "settings_command_reset": "Default",
+        "settings_command_default": "Default: {path}",
+        "settings_command_not_in_path": "Directory {path} is not in PATH — the dsh command will not be found in a new terminal.",
+        "command_dir_dialog_title": "Choose the dsh command directory",
+        "settings_update_channel": "Update channel",
+        "settings_channel_stable": "Stable (latest)",
+        "settings_channel_nightly": "Nightly (nightly/next)",
+        "settings_channel_note": "The nightly channel may contain unstable builds and requires explicit confirmation.",
+        "settings_nightly_title": "Enable nightly channel?",
+        "settings_nightly_text": "Nightly updates may be unstable. Enable the nightly channel?",
+        "settings_channel_unavailable": "Channel {channel} is unavailable in the update source: {detail}",
         "tray_open": "Open",
         "tray_quit": "Quit",
         "tray_unavailable_title": "Tray unavailable",
@@ -537,6 +569,23 @@ def sanitize_filename(name: str) -> str:
     return value or "download"
 
 
+def valid_update_channel(value: object) -> str:
+    return value if isinstance(value, str) and value in UPDATE_CHANNEL_TAGS else "stable"
+
+
+def path_contains_directory(path_value: str, directory: Path) -> bool:
+    """True when one PATH entry names the same directory after normalization."""
+    if not path_value:
+        return False
+    target = os.path.normpath(str(Path(directory).expanduser()))
+    for entry in path_value.split(os.pathsep):
+        if not entry:
+            continue
+        if os.path.normpath(os.path.expanduser(entry)) == target:
+            return True
+    return False
+
+
 def next_update_delay(
     previous_base: float,
     failed: bool,
@@ -627,6 +676,7 @@ def resolve_update_config(settings: "Settings", env: Optional[dict] = None) -> t
             "interval_seconds": interval,
             "max_backoff_seconds": max_backoff,
             "jitter": jitter,
+            "channel": valid_update_channel(stored.get("channel")),
         },
         notes,
     )
@@ -873,6 +923,7 @@ class UpdateJournal:
     ALLOWED_FIELDS = {
         "phase",
         "operation",
+        "channel",
         "currentVersion",
         "targetVersion",
         "percent",
@@ -1181,24 +1232,37 @@ def read_dsh_version(command: list[str]) -> Optional[str]:
     return match.group(0) if match else None
 
 
-def fetch_latest_dsh_version(timeout: float = 8.0) -> tuple[Optional[str], Optional[str]]:
-    """Ask the npm registry for the latest published @deepseek-ai/dsh version."""
-    request = Request(
-        DSH_REGISTRY_LATEST_URL,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": f"dsh-desktop/{APP_VERSION}",
-        },
-    )
-    try:
-        with urlopen(request, timeout=timeout) as response:
-            payload = json.load(response)
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
-    version = payload.get("version") if isinstance(payload, dict) else None
-    if not isinstance(version, str) or not DSH_VERSION_RE.search(version):
-        return None, "реестр npm вернул неожиданный ответ"
-    return version, None
+def fetch_latest_dsh_version(
+    timeout: float = 8.0,
+    channel: str = "stable",
+) -> tuple[Optional[str], Optional[str]]:
+    """Ask the npm registry for the version of the selected dist-tag channel."""
+    channel = valid_update_channel(channel)
+    tags = UPDATE_CHANNEL_TAGS[channel]
+    last_error: Optional[str] = None
+    for tag in tags:
+        request = Request(
+            f"{DSH_REGISTRY_BASE_URL}/{tag}",
+            headers={
+                "Accept": "application/json",
+                "User-Agent": f"dsh-desktop/{APP_VERSION}",
+            },
+        )
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                payload = json.load(response)
+        except HTTPError as exc:
+            if exc.code == 404:
+                last_error = f"dist-tag {tag} not found"
+                continue
+            return None, str(exc)
+        except (OSError, ValueError) as exc:
+            return None, str(exc)
+        version = payload.get("version") if isinstance(payload, dict) else None
+        if not isinstance(version, str) or not DSH_VERSION_RE.search(version):
+            return None, "реестр npm вернул неожиданный ответ"
+        return version, None
+    return None, f"канал {channel} недоступен в npm-реестре ({last_error or 'no dist-tag'})"
 
 
 def find_tool(name: str) -> Optional[str]:
@@ -1332,6 +1396,7 @@ class Settings:
             "interval_seconds": UPDATE_DEFAULT_INTERVAL_SECONDS,
             "max_backoff_seconds": UPDATE_DEFAULT_MAX_BACKOFF_SECONDS,
             "jitter": UPDATE_DEFAULT_JITTER,
+            "channel": "stable",
         }
     )
     command: dict = field(default_factory=lambda: {"directory": None})
@@ -1362,6 +1427,7 @@ class Settings:
             "interval_seconds": UPDATE_DEFAULT_INTERVAL_SECONDS,
             "max_backoff_seconds": UPDATE_DEFAULT_MAX_BACKOFF_SECONDS,
             "jitter": UPDATE_DEFAULT_JITTER,
+            "channel": "stable",
         }
         raw_updates = data.get("updates")
         if isinstance(raw_updates, dict):
@@ -1376,6 +1442,9 @@ class Settings:
             jitter = raw_updates.get("jitter")
             if isinstance(jitter, (int, float)) and not isinstance(jitter, bool) and 0.0 <= float(jitter) <= 1.0:
                 updates["jitter"] = float(jitter)
+            channel = raw_updates.get("channel")
+            if isinstance(channel, str) and channel in UPDATE_CHANNEL_TAGS:
+                updates["channel"] = channel
             if updates["max_backoff_seconds"] < updates["interval_seconds"]:
                 updates["max_backoff_seconds"] = updates["interval_seconds"]
         raw_command = data.get("command")
@@ -2488,25 +2557,27 @@ class DesktopWindow(Gtk.ApplicationWindow):
                 self._inform(tr("update_check_title"), tr("update_check_no_dsh"))
             return False
         self._update_state = "checking"
+        channel = valid_update_channel(self._update_config.get("channel"))
         self._update_journal.append(
             "check",
             phase="checking",
             operation="check",
+            channel=channel,
             currentVersion=self.app.current_dsh_version,
         )
         if manual:
             self._set_status(tr("status_checking"))
         threading.Thread(
             target=self._update_check_worker,
-            args=(command, manual),
+            args=(command, manual, channel),
             name="dsh-update-check",
             daemon=True,
         ).start()
         return True
 
-    def _update_check_worker(self, command: list[str], manual: bool) -> None:
+    def _update_check_worker(self, command: list[str], manual: bool, channel: str) -> None:
         current = read_dsh_version(command)
-        latest, error = fetch_latest_dsh_version()
+        latest, error = fetch_latest_dsh_version(channel=channel)
         GLib.idle_add(self._update_check_finished, manual, current, latest, error)
 
     def _update_check_finished(
@@ -2538,6 +2609,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
                 "check",
                 phase="available",
                 operation="check",
+                channel=valid_update_channel(self._update_config.get("channel")),
                 currentVersion=current,
                 targetVersion=latest,
             )
@@ -2555,6 +2627,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
                     "error",
                     phase="error",
                     operation="check",
+                    channel=valid_update_channel(self._update_config.get("channel")),
                     currentVersion=current,
                     targetVersion=latest,
                     errorCode=error_code or "unknown",
@@ -2564,6 +2637,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
                     "check",
                     phase="idle",
                     operation="check",
+                    channel=valid_update_channel(self._update_config.get("channel")),
                     currentVersion=current,
                     targetVersion=latest,
                 )
@@ -3521,6 +3595,7 @@ class DesktopApp(Gtk.Application):
         area = dialog.get_content_area()
         area.set_spacing(10)
         area.set_border_width(14)
+
         tray_check = Gtk.CheckButton(label=tr("settings_tray"))
         tray_check.set_active(bool(self.settings.close_to_tray))
         if not available:
@@ -3535,6 +3610,7 @@ class DesktopApp(Gtk.Application):
             area.pack_start(hint, False, False, 0)
         else:
             area.pack_start(tray_check, False, False, 0)
+
         language_label = Gtk.Label(label=tr("settings_language"))
         language_label.set_xalign(0)
         area.pack_start(language_label, False, False, 0)
@@ -3552,20 +3628,179 @@ class DesktopApp(Gtk.Application):
         note.set_xalign(0)
         note.get_style_context().add_class("dim-label")
         area.pack_start(note, False, False, 0)
+
+        default_command_dir = Path.home() / ".local" / "bin"
+        command_settings = self.settings.command if isinstance(self.settings.command, dict) else {}
+        stored_dir = command_settings.get("directory")
+        chosen_directory: Optional[Path] = (
+            Path(stored_dir).expanduser()
+            if isinstance(stored_dir, str) and stored_dir.startswith("/")
+            else None
+        )
+        command_label = Gtk.Label(label=tr("settings_command_dir"))
+        command_label.set_xalign(0)
+        area.pack_start(command_label, False, False, 0)
+        command_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        command_path_label = Gtk.Label()
+        command_path_label.set_xalign(0)
+        command_path_label.set_hexpand(True)
+        command_path_label.set_line_wrap(True)
+        command_path_label.set_max_width_chars(48)
+        command_choose = Gtk.Button(label=tr("settings_command_choose"))
+        command_reset = Gtk.Button(label=tr("settings_command_reset"))
+        command_row.pack_start(command_path_label, True, True, 0)
+        command_row.pack_start(command_choose, False, False, 0)
+        command_row.pack_start(command_reset, False, False, 0)
+        area.pack_start(command_row, False, False, 0)
+        command_hint = Gtk.Label(
+            label=tr("settings_command_default", path=str(default_command_dir))
+        )
+        command_hint.set_xalign(0)
+        command_hint.set_line_wrap(True)
+        command_hint.set_max_width_chars(56)
+        command_hint.get_style_context().add_class("dim-label")
+        area.pack_start(command_hint, False, False, 0)
+        command_warning = Gtk.Label()
+        command_warning.set_xalign(0)
+        command_warning.set_line_wrap(True)
+        command_warning.set_max_width_chars(56)
+        area.pack_start(command_warning, False, False, 0)
+
+        def effective_command_dir() -> Path:
+            return chosen_directory if chosen_directory is not None else default_command_dir
+
+        def refresh_command_dir() -> None:
+            current = effective_command_dir()
+            command_path_label.set_text(str(current))
+            combined_path = os.environ.get("PATH", "") + os.pathsep + (_login_shell_path() or "")
+            if path_contains_directory(combined_path, current):
+                command_warning.set_text("")
+                command_warning.set_visible(False)
+            else:
+                command_warning.set_text(
+                    tr("settings_command_not_in_path", path=str(current))
+                )
+                command_warning.set_visible(True)
+
+        def choose_command_dir(*_args) -> None:
+            nonlocal chosen_directory
+            chooser = Gtk.FileChooserDialog(
+                title=tr("command_dir_dialog_title"),
+                transient_for=dialog,
+                action=Gtk.FileChooserAction.SELECT_FOLDER,
+            )
+            chooser.add_buttons(
+                tr("button_cancel"),
+                Gtk.ResponseType.CANCEL,
+                tr("button_choose"),
+                Gtk.ResponseType.ACCEPT,
+            )
+            chooser.set_current_folder(str(effective_command_dir()))
+            try:
+                if chooser.run() == Gtk.ResponseType.ACCEPT:
+                    filename = chooser.get_filename()
+                    if filename:
+                        chosen_directory = Path(filename).expanduser()
+            finally:
+                chooser.destroy()
+            refresh_command_dir()
+
+        def reset_command_dir(*_args) -> None:
+            nonlocal chosen_directory
+            chosen_directory = None
+            refresh_command_dir()
+
+        command_choose.connect("clicked", choose_command_dir)
+        command_reset.connect("clicked", reset_command_dir)
+
+        channel_label = Gtk.Label(label=tr("settings_update_channel"))
+        channel_label.set_xalign(0)
+        area.pack_start(channel_label, False, False, 0)
+        channel_combo = Gtk.ComboBoxText()
+        channel_combo.append("stable", tr("settings_channel_stable"))
+        channel_combo.append("nightly", tr("settings_channel_nightly"))
+        old_channel = valid_update_channel(self.settings.updates.get("channel"))
+        channel_combo.set_active_id(old_channel)
+        area.pack_start(channel_combo, False, False, 0)
+        channel_note = Gtk.Label(label=tr("settings_channel_note"))
+        channel_note.set_line_wrap(True)
+        channel_note.set_max_width_chars(56)
+        channel_note.set_xalign(0)
+        channel_note.get_style_context().add_class("dim-label")
+        area.pack_start(channel_note, False, False, 0)
+
         dialog.show_all()
+        refresh_command_dir()
         response = dialog.run()
         tray_selected = bool(tray_check.get_active())
         locale_selected = combo.get_active_id() or "auto"
+        channel_selected = valid_update_channel(channel_combo.get_active_id())
+        selected_directory = chosen_directory
         dialog.destroy()
         if response != Gtk.ResponseType.OK:
             return
         if tray_selected and not available:
             window._inform(tr("tray_unavailable_title"), tr("settings_tray_unavailable"))
             tray_selected = False
+
+        new_channel = old_channel
+        if channel_selected == "nightly":
+            if old_channel == "nightly":
+                new_channel = "nightly"
+            else:
+                confirm = Gtk.MessageDialog(
+                    transient_for=window,
+                    modal=True,
+                    message_type=Gtk.MessageType.QUESTION,
+                    buttons=Gtk.ButtonsType.NONE,
+                    text=tr("settings_nightly_title"),
+                )
+                confirm.format_secondary_text(tr("settings_nightly_text"))
+                confirm.add_button(tr("button_cancel"), Gtk.ResponseType.CANCEL)
+                enable_button = confirm.add_button(tr("button_continue"), Gtk.ResponseType.OK)
+                enable_button.get_style_context().add_class("suggested-action")
+                confirm.set_default_response(Gtk.ResponseType.CANCEL)
+                confirmed = confirm.run() == Gtk.ResponseType.OK
+                confirm.destroy()
+                if confirmed:
+                    version, channel_error = fetch_latest_dsh_version(channel="nightly")
+                    if version is None:
+                        window._inform(
+                            tr("settings_title"),
+                            tr(
+                                "settings_channel_unavailable",
+                                channel="nightly",
+                                detail=channel_error or "?",
+                            ),
+                        )
+                    else:
+                        new_channel = "nightly"
+        else:
+            new_channel = "stable"
+
         self.settings.close_to_tray = tray_selected
         self.settings.locale = locale_selected
+        if not isinstance(self.settings.updates, dict):
+            self.settings.updates = {}
+        self.settings.updates["channel"] = new_channel
+        if not isinstance(self.settings.command, dict):
+            self.settings.command = {}
+        stored_directory = None
+        if selected_directory is not None:
+            normalized = os.path.normpath(str(selected_directory))
+            if normalized != os.path.normpath(str(default_command_dir)):
+                stored_directory = normalized
+        self.settings.command["directory"] = stored_directory
         self.settings.save()
+        window._update_config["channel"] = new_channel
         self.update_tray()
+        if new_channel != old_channel:
+            window._available_update = None
+            window._update_bar.set_revealed(False)
+            window._update_state = "idle"
+            GLib.timeout_add_seconds(
+                1, lambda: (window.check_updates(manual=False), False)[1]
+            )
 
     # -- zoom ------------------------------------------------------------
 

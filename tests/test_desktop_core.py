@@ -1,5 +1,6 @@
 """Unit tests for pure shell helpers: URLs, redaction, settings, updates, crash reports."""
 
+import io
 import json
 import os
 import sys
@@ -8,6 +9,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -174,6 +176,66 @@ class TrayPolicyTests(unittest.TestCase):
         self.assertFalse(dd.should_hide_to_tray(True, False, False))
         self.assertFalse(dd.should_hide_to_tray(True, True, True))
 
+    def test_path_contains_directory(self):
+        self.assertTrue(dd.path_contains_directory("/usr/bin:/home/u/.local/bin", Path("/home/u/.local/bin")))
+        self.assertTrue(dd.path_contains_directory("/home/u/.local/bin/:/usr/bin", Path("/home/u/.local/bin")))
+        self.assertFalse(dd.path_contains_directory("/usr/bin:/opt/bin", Path("/home/u/.local/bin")))
+        self.assertFalse(dd.path_contains_directory("", Path("/home/u/.local/bin")))
+
+
+class UpdateChannelTests(unittest.TestCase):
+    class _Response:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def __enter__(self):
+            return io.BytesIO(json.dumps(self.payload).encode("utf-8"))
+
+        def __exit__(self, *_args):
+            return False
+
+    def test_nightly_falls_back_from_missing_nightly_tag_to_next(self):
+        calls = []
+
+        def fake_urlopen(request, timeout=8.0):
+            calls.append(request.full_url)
+            if request.full_url.endswith("/nightly"):
+                raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+            if request.full_url.endswith("/next"):
+                return self._Response({"version": "9.9.9-nightly"})
+            raise AssertionError(request.full_url)
+
+        with mock.patch.object(dd, "urlopen", side_effect=fake_urlopen):
+            version, error = dd.fetch_latest_dsh_version(channel="nightly")
+        self.assertEqual(version, "9.9.9-nightly")
+        self.assertIsNone(error)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].endswith("/nightly"))
+        self.assertTrue(calls[1].endswith("/next"))
+
+    def test_stable_uses_latest_tag(self):
+        calls = []
+
+        def fake_urlopen(request, timeout=8.0):
+            calls.append(request.full_url)
+            return self._Response({"version": "0.3.0"})
+
+        with mock.patch.object(dd, "urlopen", side_effect=fake_urlopen):
+            version, error = dd.fetch_latest_dsh_version(channel="stable")
+        self.assertEqual(version, "0.3.0")
+        self.assertIsNone(error)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0].endswith("/latest"))
+
+    def test_unavailable_channel_reports_error(self):
+        def fake_urlopen(request, timeout=8.0):
+            raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+        with mock.patch.object(dd, "urlopen", side_effect=fake_urlopen):
+            version, error = dd.fetch_latest_dsh_version(channel="nightly")
+        self.assertIsNone(version)
+        self.assertIn("nightly", error or "")
+
 
 class ErrorClassificationTests(unittest.TestCase):
     def test_classification(self):
@@ -227,17 +289,20 @@ class SettingsTests(unittest.TestCase):
                 self.assertFalse(settings.close_to_tray)
                 settings.close_to_tray = True
                 settings.locale = "en"
+                settings.updates["channel"] = "nightly"
                 settings.save()
                 saved = json.loads(settings_file.read_text(encoding="utf-8"))
                 self.assertEqual(saved["version"], 2)
                 self.assertEqual(saved["unknown_future"], {"keep": 1})
                 self.assertEqual(saved["locale"], "en")
                 self.assertTrue(saved["close_to_tray"])
+                self.assertEqual(saved["updates"]["channel"], "nightly")
                 self.assertEqual(settings_file.stat().st_mode & 0o777, 0o600)
                 again = dd.Settings.load()
                 self.assertEqual(again.extra["unknown_future"], {"keep": 1})
                 self.assertTrue(again.close_to_tray)
                 self.assertEqual(again.locale, "en")
+                self.assertEqual(again.updates["channel"], "nightly")
 
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
