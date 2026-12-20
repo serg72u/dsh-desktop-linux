@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 bin/
 dist/
+assets/*.bak-*
+assets/*.bak-*/
