@@ -30,8 +30,12 @@
   с экспоненциальной задержкой, журнал обновлений — `updates.jsonl`;
 * меню: перезагрузка страницы, перезапуск сервера, открыть в браузере,
   копировать адрес, масштаб, инспектор WebKit, «Настройки…»,
-  «Управление командой dsh…»,
+  «Управление командой dsh…», «Установить runtime из архива…»,
   «Указать путь к dsh…», проверка обновлений, журнал, «О программе»;
+* опциональный встроенный runtime (Node + публичный `@deepseek-ai/dsh` + pnpm)
+  в `~/.local/share/dsh-desktop/runtime/` с манифестом и проверкой целостности;
+  включается в настройках (`auto`/`bundled`/`system`) и имеет приоритет над
+  системным `dsh`;
 * в настройках можно выбрать язык оболочки (авто/ru/en, применяется после
   перезапуска), включить сворачивание окна в трей (если в системе доступен
   AppIndicator; по умолчанию выключено), выбрать каталог установки команды
@@ -47,8 +51,9 @@
 * скачивания сохраняются с очищенным именем файла; внешние ссылки открываются
   в системном браузере, произвольные схемы и `file:` как переходы заблокированы.
 
-Зависимости — только системные: Python 3, PyGObject и WebKitGTK 4.1.
-Никаких `npm`/`pip` пакетов приложению не нужно.
+Самой оболочке нужны только системные Python 3, PyGObject и WebKitGTK 4.1.
+Node.js, `dsh` и `pnpm` могут быть системными или поставляться встроенным
+runtime; Python-пакеты для офисных инструментов ставятся в системный Python.
 
 ## Требования
 
@@ -60,7 +65,8 @@
 
 Нужен установленный CLI DeepSeek Harness: `npm install -g @deepseek-ai/dsh`
 (или уже установленное приложение DeepSeek Harness Desktop для macOS/Windows —
-его `dsh` тоже подойдёт, если он доступен в `PATH`).
+его `dsh` тоже подойдёт, если он доступен в `PATH`). Если установлен встроенный
+runtime (см. раздел ниже), системные Node.js и `dsh` не требуются.
 
 Опционально для сворачивания в трей нужен AppIndicator:
 `sudo apt install gir1.2-ayatanaappindicator3-0.1` (в GNOME также может
@@ -77,6 +83,8 @@ cd dsh-desktop-linux
 Скрипт копирует файлы в `~/.local` и создаёт:
 
 * `~/.local/share/dsh-desktop/` — сама программа и ресурсы;
+* `~/.local/share/dsh-desktop/runtime/` — встроенный runtime, если в дереве
+  исходников собран `dist/runtime` (см. «Встроенный runtime»);
 * `~/.local/bin/dsh-desktop` — команда запуска;
 * `~/.local/share/dsh-desktop/bin/dsh` — launcher для управляемой команды `dsh`;
 * `~/.local/share/applications/ai.deepseek.dsh.Desktop.desktop` — ярлык в меню;
@@ -127,6 +135,69 @@ dsh-desktop --manage-command remove --expected FINGERPRINT [--command-dir DIR]
 dsh» (кнопки «Выбрать…»/«По умолчанию»). Если выбранный каталог не входит в
 `PATH` (с учётом PATH login-оболочки), в диалоге показывается предупреждение.
 
+## Встроенный runtime (bundled)
+
+Свой bundle собирается из публичных пакетов и кладётся в `runtime/` установочного
+префикса. Внутри: `bin/node`, `bin/dsh`, `bin/pnpm`, `node_modules/@deepseek-ai/dsh`
+(со всеми зависимостями) и `runtime.json` с версиями, платформой/архитектурой,
+`sharedPackages`, списком `files` (`bytes`, `sha256`, `executable`) и
+`payloadDigest`.
+
+Сборка (нужны сеть и установленный `@deepseek-ai/dsh`; Node берётся из `--node`
+или из `PATH`/nvm и должен удовлетворять `^24.22.3 || >=26.13.1`; pnpm 11.28.5
+скачивается из npm-реестра):
+
+```sh
+python3 tools/build-runtime.py --output dist/runtime
+./install.sh
+```
+
+При желании можно сразу сделать архив:
+
+```sh
+python3 tools/build-runtime.py --archive dist/dsh-desktop-runtime-0.3.0-rc.4-linux-x64.tar.gz
+```
+
+Текущий собранный комплект: `dsh 0.3.0-rc.4`, Node `24.24.0`, pnpm `11.28.5`,
+≈890 МБ (≈44 тыс. файлов). Готовый архив:
+`dist/deepseek-harness-desktop-runtime-0.3.0-rc.4-linux-x64.tar.gz` (272 МБ,
+sha256 в файле `.sha256`). `install.sh` копирует `dist/runtime` в
+`~/.local/share/dsh-desktop/runtime` (или в путь из `DSH_DESKTOP_RUNTIME_SOURCE`).
+
+Проверка и обновление:
+
+```sh
+dsh-desktop --verify-runtime                 # полная проверка sha256/payloadDigest
+dsh-desktop --install-runtime PATH           # каталог или .tar.gz/.tar.xz/.zip
+```
+
+`--install-runtime` полностью проверяет манифест, атомарно заменяет `runtime`
+(сохраняя `runtime.previous` для отката); при любой ошибке прежний runtime
+остаётся на месте. В GUI: **меню → «Установить runtime из архива…»** — приложение
+останавливает сервер, устанавливает архив, перезапускает сервер и показывает
+ошибку/успех. Обновление встроенного runtime не использует глобальный npm.
+
+В **Настройки…** есть режим runtime:
+
+* `auto` (по умолчанию) — встроенный runtime, если он установлен и валиден,
+  иначе системный `dsh`;
+* `bundled` — только встроенный (при отсутствии/повреждении — ошибка без
+  запуска повреждённого runtime);
+* `system` — только системный `dsh`.
+
+Явные `--dsh`, `DSH_DESKTOP_DSH` и сохранённый `settings.dsh_command` всегда
+имеют приоритет. Активный runtime и версия видны в «Настройки…» и «О программе».
+При активном встроенном runtime проверка обновлений npm отключается: обновлять
+его нужно заменой архива.
+
+**Python для офисных инструментов.** Встроенный Python primary runtime в этот
+bundle не входит; офисные скиллы используют системный Python. Нужные пакеты
+(ставьте в системный Python или venv, который выбран для DSH):
+
+```sh
+python3 -m pip install numpy pandas python-docx python-pptx openpyxl Pillow lxml XlsxWriter pypdf
+```
+
 ## Обновления DeepSeek Harness
 
 ![Баннер обновления](docs/update.png)
@@ -176,7 +247,7 @@ dsh» (кнопки «Выбрать…»/«По умолчанию»). Если
 
 * `~/.config/dsh-desktop/settings.json` — версия 2: путь к `dsh`, порт,
   состояние окна, локаль, расписание обновлений, каталог команды,
-  `close_to_tray`;
+  канал обновлений, режим runtime (`auto`/`bundled`/`system`), `close_to_tray`;
 * `~/.local/state/dsh-desktop/app.log` — журнал приложения и вывода `dsh web`
   (обрезается при превышении 1 МБ);
 * `~/.local/state/dsh-desktop/updates.jsonl` — журнал обновлений (только
@@ -184,12 +255,42 @@ dsh» (кнопки «Выбрать…»/«По умолчанию»). Если
 * `~/.local/state/dsh-desktop/crash/` — crash-отчёты JSON (0600, последние 20);
 * переменные окружения:
   * `DSH_DESKTOP_DSH` — путь к `dsh` (альтернатива `--dsh`);
-  * `DSH_DESKTOP_RUNTIME_DIR` — зарезервировано для будущего встроенного runtime;
+  * `DSH_DESKTOP_RUNTIME_DIR` — переопределить каталог встроенного runtime
+    (по умолчанию `~/.local/share/dsh-desktop/runtime`);
   * `DSH_DESKTOP_NO_DMABUF=1` — отключить DMA-BUF рендеринг WebKit
     (помогает при пустом/чёрном окне на некоторых драйверах Wayland/NVIDIA);
   * `DSH_DESKTOP_NO_UPDATE_CHECK=1` — не проверять обновления DeepSeek Harness
     автоматически (ручная проверка из меню остаётся);
   * `DSH_DESKTOP_VERBOSE=1` — дублировать журнал в stderr.
+
+## Мониторинг официальной Linux-сборки
+
+Скрипт проверяет, появилась ли официальная Linux-сборка DeepSeek Harness
+Desktop: ссылки на странице `https://www.deepseek.com/harness/`, прямые
+кандидаты `download.deepseek.com/desktop/dsh-latest-linux-*`, feed-каталоги
+`dsh-desk/feeds/linux-x64|linux-arm64` и Linux-ассеты GitHub-релизов
+`deepseek-ai/deepseek-harness`:
+
+```sh
+python3 tools/check-official-linux.py          # 0 — не найдено, 10 — найдено
+python3 tools/check-official-linux.py --json   # подробный отчёт
+```
+
+Состояние и последний отчёт: `~/.local/state/dsh-desktop/official-linux-monitor.json`.
+На 20.12.2026 официальная страница предлагает только macOS и Windows; при
+появлении Linux-ссылки/ассета скрипт вернёт код 10 и перечислит найденные URL.
+Наш встроенный bundle остаётся запасным вариантом до выхода официального
+Linux-runtime.
+
+Для фоновой проверки можно установить systemd user timer из `packaging/`:
+он запускает `--quiet --notify` 4 раза в день (08:00, 12:00, 16:00, 20:00) и
+показывает desktop-уведомление только при появлении Linux-сборки:
+
+```sh
+cp packaging/dsh-official-linux-monitor.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now dsh-official-linux-monitor.timer
+```
 
 ## Устранение неполадок
 

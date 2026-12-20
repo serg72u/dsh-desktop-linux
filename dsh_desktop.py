@@ -55,6 +55,7 @@ gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, WebKit2
 
 import dsh_command_manager as cmdman
+import dsh_runtime as runtime_manager
 
 APP_ID = "ai.deepseek.dsh.Desktop"
 APP_NAME = "DeepSeek Harness"
@@ -154,6 +155,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "menu_zoom_out": "Уменьшить",
         "menu_zoom_reset": "Сбросить",
         "menu_devtools": "Инструменты разработчика",
+        "menu_install_runtime": "Установить runtime из архива…",
+        "runtime_install_title": "Установка встроенного runtime",
+        "runtime_install_choose": "Выберите архив runtime (.tar.gz, .tar.xz, .zip)",
+        "runtime_install_confirm": "Установить runtime из файла\n{path}?\nСервер будет остановлен и перезапущен.",
+        "runtime_install_success": "Встроенный runtime обновлён: dsh {version}, Node {node}, pnpm {pnpm}.",
+        "runtime_install_error": "Не удалось установить runtime: {detail}",
         "menu_settings": "Настройки…",
         "menu_manage_command": "Управление командой dsh…",
         "menu_locate_dsh": "Указать путь к dsh…",
@@ -211,6 +218,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "update_check_no_update": "Обновлений нет: установлена версия {current}, в реестре — {latest}.",
         "update_check_failed": "Не удалось проверить обновления: {error}",
         "update_check_no_version": "Не удалось определить установленную версию DeepSeek Harness.",
+        "update_bundled_info": "Используется встроенный runtime; обновление выполняется заменой архива через «Установить runtime из архива…», а не глобальным npm.\n\n{runtime}",
         "update_check_attach": "Приложение подключено к внешнему серверу dsh web, поэтому обновление недоступно.",
         "update_check_no_dsh": "Сначала нужно найти исполняемый файл dsh — укажите путь в меню «Указать путь к dsh…».",
         "update_available_title": "Доступно обновление DeepSeek Harness",
@@ -292,6 +300,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings_command_default": "По умолчанию: {path}",
         "settings_command_not_in_path": "Каталог {path} не входит в PATH — команда dsh не будет найдена в новом терминале.",
         "command_dir_dialog_title": "Выберите каталог для команды dsh",
+        "settings_runtime": "Runtime dsh",
+        "settings_runtime_auto": "Авто (встроенный, если установлен)",
+        "settings_runtime_bundled": "Только встроенный",
+        "settings_runtime_system": "Системный",
+        "settings_runtime_installed": "Встроенный runtime: dsh {version}, Node {node}, pnpm {pnpm}.",
+        "settings_runtime_unavailable": "Встроенный runtime недоступен: {detail}",
+        "settings_runtime_note": "Применяется при следующем запуске сервера или приложения.",
+        "about_runtime_bundled": "Runtime: встроенный, dsh {version} (Node {node}, pnpm {pnpm})",
+        "about_runtime_system": "Runtime: системный dsh {version} ({path})",
         "settings_update_channel": "Канал обновлений",
         "settings_channel_stable": "Стабильный (latest)",
         "settings_channel_nightly": "Ночной (nightly/next)",
@@ -330,6 +347,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "menu_zoom_out": "Zoom out",
         "menu_zoom_reset": "Reset zoom",
         "menu_devtools": "Developer tools",
+        "menu_install_runtime": "Install runtime from archive…",
+        "runtime_install_title": "Install bundled runtime",
+        "runtime_install_choose": "Choose a runtime archive (.tar.gz, .tar.xz, .zip)",
+        "runtime_install_confirm": "Install runtime from file\n{path}?\nThe server will be stopped and restarted.",
+        "runtime_install_success": "Bundled runtime updated: dsh {version}, Node {node}, pnpm {pnpm}.",
+        "runtime_install_error": "Cannot install runtime: {detail}",
         "menu_settings": "Settings…",
         "menu_manage_command": "Manage dsh Command…",
         "menu_locate_dsh": "Locate dsh…",
@@ -381,6 +404,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "status_safe_mode": "Safe mode",
         "status_details_copied": "Details copied",
         "safe_mode_badge": "safe mode",
+        "update_bundled_info": "The bundled runtime is in use; update it by replacing the archive via “Install runtime from archive…”, not via global npm.\n\n{runtime}",
         "update_bar_text": "DeepSeek Harness {latest} is available (installed: {current}).",
         "update_button_busy": "Updating…",
         "update_check_title": "Check for updates",
@@ -468,6 +492,15 @@ STRINGS: dict[str, dict[str, str]] = {
         "settings_command_default": "Default: {path}",
         "settings_command_not_in_path": "Directory {path} is not in PATH — the dsh command will not be found in a new terminal.",
         "command_dir_dialog_title": "Choose the dsh command directory",
+        "settings_runtime": "dsh runtime",
+        "settings_runtime_auto": "Auto (bundled when installed)",
+        "settings_runtime_bundled": "Bundled only",
+        "settings_runtime_system": "System",
+        "settings_runtime_installed": "Bundled runtime: dsh {version}, Node {node}, pnpm {pnpm}.",
+        "settings_runtime_unavailable": "Bundled runtime is unavailable: {detail}",
+        "settings_runtime_note": "Applies on the next server or application start.",
+        "about_runtime_bundled": "Runtime: bundled, dsh {version} (Node {node}, pnpm {pnpm})",
+        "about_runtime_system": "Runtime: system dsh {version} ({path})",
         "settings_update_channel": "Update channel",
         "settings_channel_stable": "Stable (latest)",
         "settings_channel_nightly": "Nightly (nightly/next)",
@@ -1050,6 +1083,14 @@ def dsh_environment(command: Optional[list[str]] = None) -> dict:
     return env
 
 
+def bundled_runtime_dir() -> Path:
+    value = os.environ.get("DSH_DESKTOP_RUNTIME_DIR")
+    if value:
+        candidate = Path(value).expanduser()
+        return candidate if candidate.is_absolute() else Path.cwd() / candidate
+    return PKG_DIR / "runtime"
+
+
 def _which_via_login_shell(name: str) -> Optional[str]:
     shell = os.environ.get("SHELL") or "/bin/sh"
     try:
@@ -1146,6 +1187,9 @@ def _is_own_launcher(path: str) -> bool:
 def resolve_dsh_command(
     explicit: Optional[list[str]],
     saved: Optional[list[str]],
+    *,
+    runtime_dir: Optional[Path] = None,
+    runtime_mode: str = "auto",
 ) -> tuple[Optional[list[str]], list[str]]:
     """Locate and validate the dsh executable; return it plus rejection notes."""
     notes: list[str] = []
@@ -1173,6 +1217,34 @@ def resolve_dsh_command(
             return list(spec), notes
         log(f"rejected dsh candidate ({source}) {key}: {detail}")
         notes.append(f"{key} — {detail}")
+
+    runtime_mode = runtime_manager.valid_runtime_mode(runtime_mode)
+    if runtime_mode != "system" and runtime_dir is not None:
+        bundled = Path(runtime_dir).expanduser()
+        manifest_path = bundled / runtime_manager.RUNTIME_FILE
+        if manifest_path.is_file():
+            ok, detail, manifest = runtime_manager.inspect_runtime(bundled, full=False)
+            if ok:
+                wrapper = bundled / "bin" / "dsh"
+                if wrapper.is_file() and os.access(wrapper, os.X_OK):
+                    probe = probe_dsh([str(wrapper)])
+                    if probe[0]:
+                        version = ""
+                        if isinstance(manifest, dict):
+                            release = manifest.get("release", {})
+                            if isinstance(release, dict):
+                                version = str(release.get("version", ""))
+                        log(f"using bundled runtime dsh {version} ({bundled})")
+                        return [str(wrapper)], notes
+                    notes.append(f"bundled runtime: {probe[1]}")
+                else:
+                    notes.append(f"bundled runtime: {wrapper} is unavailable")
+            else:
+                notes.append(f"bundled runtime: {detail}")
+        elif runtime_mode == "bundled":
+            notes.append(f"bundled runtime: {manifest_path} not found")
+        if runtime_mode == "bundled":
+            return None, notes
 
     seen: set[str] = set()
     for command in _dsh_candidates():
@@ -1401,6 +1473,7 @@ class Settings:
     )
     command: dict = field(default_factory=lambda: {"directory": None})
     close_to_tray: bool = False
+    runtime_mode: str = "auto"
     version: int = 2
     extra: dict = field(default_factory=dict)
 
@@ -1447,6 +1520,7 @@ class Settings:
                 updates["channel"] = channel
             if updates["max_backoff_seconds"] < updates["interval_seconds"]:
                 updates["max_backoff_seconds"] = updates["interval_seconds"]
+        runtime_mode = runtime_manager.valid_runtime_mode(data.get("runtime_mode"))
         raw_command = data.get("command")
         command_settings = {"directory": None}
         if isinstance(raw_command, dict):
@@ -1462,6 +1536,7 @@ class Settings:
             "updates",
             "command",
             "close_to_tray",
+            "runtime_mode",
             "version",
         }
         extra = {key: value for key, value in data.items() if key not in known}
@@ -1474,6 +1549,7 @@ class Settings:
             updates=updates,
             command=command_settings,
             close_to_tray=bool(data.get("close_to_tray", False)),
+            runtime_mode=runtime_mode,
             version=2,
             extra=extra,
         )
@@ -1492,6 +1568,7 @@ class Settings:
                 "updates": self.updates,
                 "command": self.command,
                 "close_to_tray": bool(self.close_to_tray),
+                "runtime_mode": runtime_manager.valid_runtime_mode(self.runtime_mode),
             })
             tmp = SETTINGS_FILE.with_name(f"{SETTINGS_FILE.name}.{os.getpid()}.tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1528,6 +1605,8 @@ class Options:
     expected: Optional[str] = None
     command_dir: Optional[str] = None
     print_crash_dir: bool = False
+    verify_runtime: bool = False
+    install_runtime: Optional[str] = None
 
 
 def parse_args(argv: list[str]) -> Options:
@@ -1554,6 +1633,8 @@ def parse_args(argv: list[str]) -> Options:
     parser.add_argument("--expected", metavar="FINGERPRINT", help="ожидаемый fingerprint для --manage-command", )
     parser.add_argument("--command-dir", metavar="DIR", help="каталог для управляемой команды dsh")
     parser.add_argument("--print-crash-dir", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--verify-runtime", action="store_true", help="проверить встроенный runtime и выйти")
+    parser.add_argument("--install-runtime", metavar="PATH", help="атомарно установить/заменить встроенный runtime из каталога или архива")
     args = parser.parse_args(argv)
     return Options(
         attach=args.attach or args.url,
@@ -1568,6 +1649,8 @@ def parse_args(argv: list[str]) -> Options:
         expected=args.expected,
         command_dir=args.command_dir,
         print_crash_dir=args.print_crash_dir,
+        verify_runtime=args.verify_runtime,
+        install_runtime=args.install_runtime,
     )
 
 
@@ -2556,6 +2639,14 @@ class DesktopWindow(Gtk.ApplicationWindow):
             if manual:
                 self._inform(tr("update_check_title"), tr("update_check_no_dsh"))
             return False
+        if self.app.is_using_bundled_runtime():
+            log("update check skipped: bundled runtime is active")
+            if manual:
+                self._inform(
+                    tr("update_check_title"),
+                    tr("update_bundled_info", runtime=self.app.describe_active_runtime()),
+                )
+            return False
         self._update_state = "checking"
         channel = valid_update_channel(self._update_config.get("channel"))
         self._update_journal.append(
@@ -3364,10 +3455,37 @@ def run_manage_command(options: Options, settings: Settings) -> int:
     return 0
 
 
+def run_verify_runtime() -> int:
+    target = bundled_runtime_dir()
+    ok, detail, manifest = runtime_manager.inspect_runtime(target, full=True)
+    payload: dict = {"ok": ok, "runtimeDir": str(target), "detail": detail}
+    if isinstance(manifest, dict):
+        payload["release"] = manifest.get("release")
+        payload["files"] = len(manifest.get("files", []))
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if ok else 1
+
+
+def run_install_runtime(source: str) -> int:
+    target = bundled_runtime_dir()
+    ok, detail, manifest = runtime_manager.install_runtime(Path(source), target, keep_previous=True)
+    payload: dict = {"ok": ok, "runtimeDir": str(target), "detail": detail}
+    if isinstance(manifest, dict):
+        payload["release"] = manifest.get("release")
+        payload["files"] = len(manifest.get("files", []))
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if ok else 1
+
+
 def exec_dsh_command(arguments: list[str]) -> int:
     settings = Settings.load()
     set_locale(settings.locale)
-    command, notes = resolve_dsh_command(None, settings.dsh_command)
+    command, notes = resolve_dsh_command(
+        None,
+        settings.dsh_command,
+        runtime_dir=bundled_runtime_dir(),
+        runtime_mode=settings.runtime_mode,
+    )
     if command is None:
         print(tr("error_missing_dsh_message"), file=sys.stderr)
         for note in notes:
@@ -3441,6 +3559,7 @@ class DesktopApp(Gtk.Application):
         menu.append(tr("menu_devtools"), "app.devtools")
         menu.append(tr("menu_settings"), "app.settings")
         menu.append(tr("menu_manage_command"), "app.manage-command")
+        menu.append(tr("menu_install_runtime"), "app.install-runtime")
         menu.append(tr("menu_locate_dsh"), "app.locate-dsh")
         menu.append(tr("menu_check_updates"), "app.check-updates")
         menu.append(tr("menu_open_log"), "app.open-log")
@@ -3468,6 +3587,7 @@ class DesktopApp(Gtk.Application):
         add("fullscreen", lambda: self.window and self.window.toggle_fullscreen(), ["F11"])
         add("settings", self.show_settings)
         add("manage-command", self.manage_command)
+        add("install-runtime", self.install_runtime_dialog)
         add("locate-dsh", lambda: self.window and self.locate_dsh(self.window))
         add("check-updates", lambda: self.window and self.window.check_updates(manual=True))
         add("open-log", lambda: self.window and self.window.open_log())
@@ -3558,6 +3678,18 @@ class DesktopApp(Gtk.Application):
     def tray_active(self) -> bool:
         return bool(self._tray is not None and self._tray.active and self.settings.close_to_tray)
 
+    def is_using_bundled_runtime(self) -> bool:
+        command = self._command_cache or self.resolve_command()
+        if not command:
+            return False
+        try:
+            return (
+                Path(command[0]).expanduser().resolve()
+                == (bundled_runtime_dir() / "bin" / "dsh").resolve()
+            )
+        except OSError:
+            return False
+
     def update_tray(self) -> None:
         if self.settings.close_to_tray and self.tray_available():
             if self._tray is None or not self._tray.active:
@@ -3628,6 +3760,43 @@ class DesktopApp(Gtk.Application):
         note.set_xalign(0)
         note.get_style_context().add_class("dim-label")
         area.pack_start(note, False, False, 0)
+
+        runtime_dir = bundled_runtime_dir()
+        rt_ok, rt_detail, rt_manifest = runtime_manager.inspect_runtime(runtime_dir, full=False)
+        runtime_label = Gtk.Label(label=tr("settings_runtime"))
+        runtime_label.set_xalign(0)
+        area.pack_start(runtime_label, False, False, 0)
+        runtime_combo = Gtk.ComboBoxText()
+        runtime_combo.append("auto", tr("settings_runtime_auto"))
+        runtime_combo.append("bundled", tr("settings_runtime_bundled"))
+        runtime_combo.append("system", tr("settings_runtime_system"))
+        old_runtime_mode = runtime_manager.valid_runtime_mode(self.settings.runtime_mode)
+        runtime_combo.set_active_id(old_runtime_mode)
+        area.pack_start(runtime_combo, False, False, 0)
+        if rt_ok and isinstance(rt_manifest, dict):
+            release = rt_manifest.get("release", {})
+            if not isinstance(release, dict):
+                release = {}
+            runtime_text = tr(
+                "settings_runtime_installed",
+                version=release.get("version", "?"),
+                node=release.get("nodeVersion", "?"),
+                pnpm=release.get("pnpmVersion", "?"),
+            )
+        else:
+            runtime_text = tr("settings_runtime_unavailable", detail=rt_detail or "?")
+        runtime_info = Gtk.Label(label=runtime_text)
+        runtime_info.set_xalign(0)
+        runtime_info.set_line_wrap(True)
+        runtime_info.set_max_width_chars(56)
+        runtime_info.get_style_context().add_class("dim-label")
+        area.pack_start(runtime_info, False, False, 0)
+        runtime_note = Gtk.Label(label=tr("settings_runtime_note"))
+        runtime_note.set_xalign(0)
+        runtime_note.set_line_wrap(True)
+        runtime_note.set_max_width_chars(56)
+        runtime_note.get_style_context().add_class("dim-label")
+        area.pack_start(runtime_note, False, False, 0)
 
         default_command_dir = Path.home() / ".local" / "bin"
         command_settings = self.settings.command if isinstance(self.settings.command, dict) else {}
@@ -3734,6 +3903,7 @@ class DesktopApp(Gtk.Application):
         response = dialog.run()
         tray_selected = bool(tray_check.get_active())
         locale_selected = combo.get_active_id() or "auto"
+        runtime_selected = runtime_manager.valid_runtime_mode(runtime_combo.get_active_id())
         channel_selected = valid_update_channel(channel_combo.get_active_id())
         selected_directory = chosen_directory
         dialog.destroy()
@@ -3780,6 +3950,7 @@ class DesktopApp(Gtk.Application):
 
         self.settings.close_to_tray = tray_selected
         self.settings.locale = locale_selected
+        self.settings.runtime_mode = runtime_selected
         if not isinstance(self.settings.updates, dict):
             self.settings.updates = {}
         self.settings.updates["channel"] = new_channel
@@ -3794,6 +3965,9 @@ class DesktopApp(Gtk.Application):
         self.settings.save()
         window._update_config["channel"] = new_channel
         self.update_tray()
+        if runtime_selected != old_runtime_mode:
+            self.invalidate_command()
+            window._set_status(tr("settings_runtime_note"))
         if new_channel != old_channel:
             window._available_update = None
             window._update_bar.set_revealed(False)
@@ -3819,7 +3993,12 @@ class DesktopApp(Gtk.Application):
     def resolve_command(self) -> Optional[list[str]]:
         if self._command_cache:
             return self._command_cache
-        command, notes = resolve_dsh_command(self.options.dsh_command, self.settings.dsh_command)
+        command, notes = resolve_dsh_command(
+            self.options.dsh_command,
+            self.settings.dsh_command,
+            runtime_dir=bundled_runtime_dir(),
+            runtime_mode=self.settings.runtime_mode,
+        )
         self.resolution_notes = notes
         if command:
             self._command_cache = command
@@ -4094,13 +4273,110 @@ class DesktopApp(Gtk.Application):
         if self.window is not None:
             self.window.start_server()
 
+    def install_runtime_dialog(self) -> None:
+        window = self.window
+        if window is None:
+            return
+        chooser = Gtk.FileChooserDialog(
+            title=tr("runtime_install_title"),
+            transient_for=window,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        chooser.add_buttons(
+            tr("button_cancel"),
+            Gtk.ResponseType.CANCEL,
+            tr("button_continue"),
+            Gtk.ResponseType.ACCEPT,
+        )
+        archive_filter = Gtk.FileFilter()
+        archive_filter.set_name(tr("runtime_install_choose"))
+        for pattern in ("*.tar.gz", "*.tgz", "*.tar.xz", "*.txz", "*.zip"):
+            archive_filter.add_pattern(pattern)
+        chooser.add_filter(archive_filter)
+        filename = None
+        try:
+            if chooser.run() == Gtk.ResponseType.ACCEPT:
+                filename = chooser.get_filename()
+        finally:
+            chooser.destroy()
+        if not filename:
+            return
+        confirm = Gtk.MessageDialog(
+            transient_for=window,
+            modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text=tr("runtime_install_title"),
+        )
+        confirm.format_secondary_text(tr("runtime_install_confirm", path=filename))
+        confirm.add_button(tr("button_cancel"), Gtk.ResponseType.CANCEL)
+        install_button = confirm.add_button(tr("button_continue"), Gtk.ResponseType.OK)
+        install_button.get_style_context().add_class("suggested-action")
+        confirm.set_default_response(Gtk.ResponseType.CANCEL)
+        confirmed = confirm.run() == Gtk.ResponseType.OK
+        confirm.destroy()
+        if not confirmed:
+            return
+        window._stop_server()
+        ok, detail, manifest = runtime_manager.install_runtime(
+            Path(filename), bundled_runtime_dir(), keep_previous=True
+        )
+        self.invalidate_command()
+        window.start_server()
+        if not ok:
+            window._inform(
+                tr("runtime_install_title"),
+                tr("runtime_install_error", detail=detail),
+            )
+            return
+        release = manifest.get("release", {}) if isinstance(manifest, dict) else {}
+        if not isinstance(release, dict):
+            release = {}
+        log(f"bundled runtime installed: {filename} -> {bundled_runtime_dir()}")
+        window._inform(
+            tr("runtime_install_title"),
+            tr(
+                "runtime_install_success",
+                version=release.get("version", "?"),
+                node=release.get("nodeVersion", "?"),
+                pnpm=release.get("pnpmVersion", "?"),
+            ),
+        )
+
+    def describe_active_runtime(self) -> str:
+        runtime_dir = bundled_runtime_dir()
+        command = self._command_cache or self.resolve_command()
+        if command:
+            try:
+                if Path(command[0]).expanduser().resolve() == (runtime_dir / "bin" / "dsh").resolve():
+                    ok, _detail, manifest = runtime_manager.inspect_runtime(runtime_dir, full=False)
+                    if ok and isinstance(manifest, dict):
+                        release = manifest.get("release", {})
+                        if not isinstance(release, dict):
+                            release = {}
+                        return tr(
+                            "about_runtime_bundled",
+                            version=release.get("version", "?"),
+                            node=release.get("nodeVersion", "?"),
+                            pnpm=release.get("pnpmVersion", "?"),
+                        )
+            except OSError:
+                pass
+            version = self.current_dsh_version or read_dsh_version(command) or "?"
+            return tr("about_runtime_system", version=version, path=" ".join(command))
+        return tr("error_missing_dsh_title")
+
     def show_about(self) -> None:
         dialog = Gtk.AboutDialog(
             transient_for=self.window,
             modal=True,
             program_name=APP_NAME,
             version=APP_VERSION,
-            comments=tr("app_summary") + "\n\n" + tr("about_comment"),
+            comments=tr("app_summary")
+            + "\n\n"
+            + tr("about_comment")
+            + "\n\n"
+            + self.describe_active_runtime(),
             website=APP_URL,
             logo_icon_name="dsh-desktop",
             license_type=Gtk.License.MIT_X11,
@@ -4131,6 +4407,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         argument == "--manage-command"
         or argument.startswith("--manage-command=")
         or argument == "--print-crash-dir"
+        or argument in ("--verify-runtime", "--install-runtime")
+        or argument.startswith("--install-runtime=")
         for argument in argv
     ):
         try:
@@ -4144,6 +4422,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         if options.print_crash_dir:
             print(CRASH_DIR)
             return 0
+        if options.verify_runtime:
+            return run_verify_runtime()
+        if options.install_runtime:
+            return run_install_runtime(options.install_runtime)
         return run_manage_command(options, settings)
 
     if any(arg in ("-h", "--help", "--version") for arg in argv):

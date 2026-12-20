@@ -93,10 +93,25 @@ echo "==> Установка файлов в $PREFIX"
 install -d "$APP_DIR/assets/icons" "$APP_DIR/bin" "$BIN_DIR" "$DESKTOP_DIR"
 install -m 644 "$HERE/dsh_desktop.py" "$APP_DIR/dsh_desktop.py"
 install -m 644 "$HERE/dsh_command_manager.py" "$APP_DIR/dsh_command_manager.py"
+install -m 644 "$HERE/dsh_runtime.py" "$APP_DIR/dsh_runtime.py"
+install -d "$APP_DIR/tools"
+install -m 755 "$HERE/tools/check-official-linux.py" "$APP_DIR/tools/check-official-linux.py"
 install -m 644 "$HERE/assets/icon.svg" "$APP_DIR/assets/icon.svg"
 for png in "$HERE"/assets/icons/*.png; do
     install -m 644 "$png" "$APP_DIR/assets/icons/$(basename "$png")"
 done
+
+RUNTIME_SRC="${DSH_DESKTOP_RUNTIME_SOURCE:-$HERE/dist/runtime}"
+if [ -f "$RUNTIME_SRC/runtime.json" ]; then
+    echo "==> Установка встроенного runtime из $RUNTIME_SRC"
+    rm -rf "$APP_DIR/.runtime-staging"
+    cp -a "$RUNTIME_SRC" "$APP_DIR/.runtime-staging"
+    rm -rf "$APP_DIR/runtime.previous"
+    if [ -d "$APP_DIR/runtime" ]; then
+        mv "$APP_DIR/runtime" "$APP_DIR/runtime.previous"
+    fi
+    mv "$APP_DIR/.runtime-staging" "$APP_DIR/runtime"
+fi
 
 PYTHON3="$(command -v python3 || true)"
 cat > "$APP_DIR/bin/dsh" <<EOF

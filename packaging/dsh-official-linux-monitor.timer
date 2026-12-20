@@ -1,0 +1,10 @@
+[Unit]
+Description=Monitor official DeepSeek Harness Linux desktop release
+
+[Timer]
+OnCalendar=*-*-* 08,12,16,20:00:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=Check for official DeepSeek Harness Linux desktop build
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/dsh-desktop/tools/check-official-linux.py --quiet --notify

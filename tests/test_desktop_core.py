@@ -287,8 +287,10 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(settings.updates["interval_seconds"], dd.UPDATE_DEFAULT_INTERVAL_SECONDS)
                 self.assertEqual(settings.extra["unknown_future"], {"keep": 1})
                 self.assertFalse(settings.close_to_tray)
+                self.assertEqual(settings.runtime_mode, "auto")
                 settings.close_to_tray = True
                 settings.locale = "en"
+                settings.runtime_mode = "bundled"
                 settings.updates["channel"] = "nightly"
                 settings.save()
                 saved = json.loads(settings_file.read_text(encoding="utf-8"))
@@ -297,12 +299,14 @@ class SettingsTests(unittest.TestCase):
                 self.assertEqual(saved["locale"], "en")
                 self.assertTrue(saved["close_to_tray"])
                 self.assertEqual(saved["updates"]["channel"], "nightly")
+                self.assertEqual(saved["runtime_mode"], "bundled")
                 self.assertEqual(settings_file.stat().st_mode & 0o777, 0o600)
                 again = dd.Settings.load()
                 self.assertEqual(again.extra["unknown_future"], {"keep": 1})
                 self.assertTrue(again.close_to_tray)
                 self.assertEqual(again.locale, "en")
                 self.assertEqual(again.updates["channel"], "nightly")
+                self.assertEqual(again.runtime_mode, "bundled")
 
     def test_corrupt_file_uses_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
