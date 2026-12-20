@@ -1,5 +1,6 @@
 """Unit tests for pure shell helpers: URLs, redaction, settings, updates, crash reports."""
 
+import base64
 import io
 import json
 import os
@@ -181,6 +182,22 @@ class TrayPolicyTests(unittest.TestCase):
         self.assertTrue(dd.path_contains_directory("/home/u/.local/bin/:/usr/bin", Path("/home/u/.local/bin")))
         self.assertFalse(dd.path_contains_directory("/usr/bin:/opt/bin", Path("/home/u/.local/bin")))
         self.assertFalse(dd.path_contains_directory("", Path("/home/u/.local/bin")))
+
+
+class ClipboardPasteTests(unittest.TestCase):
+    def test_clipboard_paste_script_embeds_image_and_escaped_text(self):
+        image = b"\x89PNG\r\n\x1a\n-fake-png-"
+        script = dd.clipboard_paste_script(image, 'line "one"\nдва')
+        self.assertIn(base64.b64encode(image).decode("ascii"), script)
+        self.assertIn(json.dumps("pasted-image.png"), script)
+        self.assertIn(json.dumps('line "one"\nдва'), script)
+        self.assertIn("new ClipboardEvent(\"paste\"", script)
+        self.assertIn("transfer.items.add(new File", script)
+        self.assertIn("target.dispatchEvent(event)", script)
+
+    def test_clipboard_paste_script_custom_filename(self):
+        script = dd.clipboard_paste_script(b"abc", filename='shot "1".png')
+        self.assertIn(json.dumps('shot "1".png'), script)
 
 
 class UpdateChannelTests(unittest.TestCase):

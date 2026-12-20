@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import hashlib
 import importlib
 import json
@@ -120,6 +121,26 @@ THEME_OBSERVER_JS = r"""
   } else {
     install();
   }
+})();
+"""
+
+CLIPBOARD_PASTE_JS = r"""
+(function () {
+  try {
+    var binary = atob(__PAYLOAD__);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    var transfer = new DataTransfer();
+    transfer.items.add(new File([bytes], __FILENAME__, {type: "image/png"}));
+    if (__TEXT__) transfer.setData("text/plain", __TEXT__);
+    var event = new ClipboardEvent("paste", {
+      clipboardData: transfer,
+      bubbles: true,
+      cancelable: true
+    });
+    var target = document.activeElement || document.body;
+    target.dispatchEvent(event);
+  } catch (err) {}
 })();
 """
 
@@ -604,6 +625,19 @@ def sanitize_filename(name: str) -> str:
 
 def valid_update_channel(value: object) -> str:
     return value if isinstance(value, str) and value in UPDATE_CHANNEL_TAGS else "stable"
+
+
+def clipboard_paste_script(
+    image: bytes,
+    text: str = "",
+    filename: str = "pasted-image.png",
+) -> str:
+    payload = base64.b64encode(image).decode("ascii")
+    return (
+        CLIPBOARD_PASTE_JS.replace("__PAYLOAD__", json.dumps(payload))
+        .replace("__FILENAME__", json.dumps(filename))
+        .replace("__TEXT__", json.dumps(text))
+    )
 
 
 def path_contains_directory(path_value: str, directory: Path) -> bool:
@@ -2213,6 +2247,10 @@ class DesktopWindow(Gtk.ApplicationWindow):
             view.connect("context-menu", self._on_context_menu)
         except Exception as exc:
             log(f"context menu unavailable: {exc}")
+        try:
+            view.connect("key-press-event", self._on_webview_key_press)
+        except Exception as exc:
+            log(f"image paste shortcut unavailable: {exc}")
 
         # Downloads are announced by the WebContext, not the WebView, in WebKitGTK 4.1.
         context = WebKit2.WebContext.get_default()
@@ -2275,11 +2313,16 @@ class DesktopWindow(Gtk.ApplicationWindow):
         except Exception as exc:
             log(f"cannot apply theme source {source!r}: {exc}")
 
-    def _context_menu_item(self, label: str, command: str) -> "WebKit2.ContextMenuItem":
-        action = Gtk.Action.new(f"ctx-{command.lower()}-{len(self._context_actions)}", label, None, None)
-        action.connect("activate", lambda *_args: self.view.execute_editing_command(command))
+    def _context_action_item(self, label: str, callback) -> "WebKit2.ContextMenuItem":
+        action = Gtk.Action.new(f"ctx-{len(self._context_actions)}", label, None, None)
+        action.connect("activate", lambda *_args: callback())
         self._context_actions.append(action)
         return WebKit2.ContextMenuItem.new(action)
+
+    def _context_menu_item(self, label: str, command: str) -> "WebKit2.ContextMenuItem":
+        return self._context_action_item(
+            label, lambda: self.view.execute_editing_command(command)
+        )
 
     @staticmethod
     def _stock_context_item(action, label: str) -> "WebKit2.ContextMenuItem":
@@ -2303,9 +2346,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
             menu.append(
                 self._stock_context_item(WebKit2.ContextMenuAction.COPY, tr("ctx_copy"))
             )
-            menu.append(
-                self._stock_context_item(WebKit2.ContextMenuAction.PASTE, tr("ctx_paste"))
-            )
+            menu.append(self._context_action_item(tr("ctx_paste"), self._paste_from_clipboard))
             menu.append(
                 self._stock_context_item(WebKit2.ContextMenuAction.DELETE, tr("ctx_delete"))
             )
@@ -3111,12 +3152,77 @@ class DesktopWindow(Gtk.ApplicationWindow):
         try:
             response = dialog.run()
             if response == Gtk.ResponseType.ACCEPT:
-                request.select_files(dialog.get_files())
+                paths = [path for path in dialog.get_filenames() if path]
+                if paths:
+                    request.select_files(paths)
+                else:
+                    request.cancel()
             else:
                 request.cancel()
+        except Exception as exc:
+            log(f"file chooser failed: {exc}")
+            try:
+                request.cancel()
+            except Exception:
+                pass
         finally:
             dialog.destroy()
         return True
+
+    def _clipboard_image_png(self) -> Optional[bytes]:
+        try:
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            if not clipboard.wait_is_image_available():
+                return None
+            pixbuf = clipboard.wait_for_image()
+            if pixbuf is None:
+                return None
+            ok, buffer = pixbuf.save_to_bufferv("png", [], [])
+            if not ok or not buffer:
+                return None
+            return bytes(buffer)
+        except Exception as exc:
+            log(f"clipboard image unavailable: {exc}")
+            return None
+
+    def _paste_image_from_clipboard(self) -> bool:
+        image = self._clipboard_image_png()
+        if image is None:
+            return False
+        text = ""
+        try:
+            clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            if clipboard.wait_is_text_available():
+                text = clipboard.wait_for_text() or ""
+        except Exception:
+            text = ""
+        script = clipboard_paste_script(image, text)
+        try:
+            self.view.run_javascript(script, None, None, None)
+        except Exception as exc:
+            log(f"clipboard image paste failed: {exc}")
+            return False
+        log(f"pasted clipboard image ({len(image)} bytes)")
+        return True
+
+    def _paste_from_clipboard(self) -> None:
+        if not self._paste_image_from_clipboard():
+            self.view.execute_editing_command("Paste")
+
+    def _on_webview_key_press(self, _widget, event) -> bool:
+        try:
+            if event.type != Gdk.EventType.KEY_PRESS:
+                return False
+            if not (event.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.META_MASK)):
+                return False
+            if event.state & (Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.MOD1_MASK):
+                return False
+            if event.keyval not in (Gdk.KEY_v, Gdk.KEY_V):
+                return False
+            return self._paste_image_from_clipboard()
+        except Exception as exc:
+            log(f"image paste shortcut failed: {exc}")
+            return False
 
     def _on_download_started(self, _context, download) -> None:
         log("download started")
