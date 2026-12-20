@@ -119,6 +119,14 @@ chmod 755 "$APP_DIR/bin/dsh"
 
 cat > "$BIN_DIR/dsh-desktop" <<EOF
 #!/bin/sh
+if [ -d "\$HOME/.local/lib/girepository-1.0" ]; then
+    if [ -n "\$GI_TYPELIB_PATH" ]; then
+        GI_TYPELIB_PATH="\$HOME/.local/lib/girepository-1.0:\$GI_TYPELIB_PATH"
+    else
+        GI_TYPELIB_PATH="\$HOME/.local/lib/girepository-1.0"
+    fi
+    export GI_TYPELIB_PATH
+fi
 exec python3 "$APP_DIR/dsh_desktop.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/dsh-desktop"
