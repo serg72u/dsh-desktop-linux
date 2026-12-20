@@ -343,43 +343,199 @@ IPC для опроса активных задач и взведённых на
 ./uninstall.sh --purge    # вместе с настройками и журналами
 ```
 
-## Как это устроено
+## Реализация
 
-`dsh_desktop.py` и `dsh_command_manager.py` — без сторонних зависимостей, кроме
-системных PyGObject/GTK/WebKit:
+Оболочка — один процесс Python 3 на GTK 3 + WebKitGTK 4.1 без сторонних
+Python-зависимостей; `dsh web` работает дочерним процессом. Код разделён на
+модули и инструменты:
 
-1. `DesktopApp` (Gtk.Application, `HANDLES_COMMAND_LINE`) даёт единственный
-   экземпляр: повторный запуск активирует существующее окно и, если передан
-   URL, открывает его; `dsh://open` только фокусирует окно;
-2. `DshServer` запускает `dsh web --host 127.0.0.1 --port … --no-open` в
-   отдельной сессии
-   (`setsid`, `PR_SET_PDEATHSIG`), читает stdout и ловит строку
-   `dsh web: <URL>`, проверяя loopback-адрес; токен редактируется в логах,
-   ошибках и отчётах;
-3. `DesktopWindow` показывает нативную страницу загрузки, затем WebKit-страницу
-   Harness; закрытие окна или выход приложения останавливает сервер (`SIGTERM`,
-   затем `SIGKILL`).
-4. Проверка обновлений сравнивает `dsh --version` с версией `latest` пакета
-   `@deepseek-ai/dsh` из реестра npm (semver, pre-release ниже релиза),
-   планирует повторные проверки с backoff/jitter и выполняет обновление
-   выбранной команды в отдельном процессе после подтверждения, после чего
-   проверяет версию и перезапускает сервер;
-5. `dsh_command_manager.py` управляет симлинком `dsh` в пользовательском PATH:
-   fingerprint, квитанция владения, блокировка, backup/restore;
-6. `log`/`read_log_tail`/crash-отчёты проходят через редактор токенов, а
-   `settings.json` пишется атомарно с правами 0600.
+| Файл | Назначение |
+|---|---|
+| `dsh_desktop.py` | GTK-приложение, окно и WebKit, управление сервером, настройки, меню, трей, обновления, диагностика |
+| `dsh_command_manager.py` | управляемый симлинк `dsh` в PATH: fingerprint, квитанция, lock, backup/restore |
+| `dsh_runtime.py` | формат `runtime.json`, проверка манифеста/файлов, атомарная установка runtime с откатом |
+| `tools/build-runtime.py` | сборка встроенного bundle из Node.js, публичного `@deepseek-ai/dsh` и pnpm |
+| `tools/check-official-linux.py` | мониторинг официальной Linux-сборки |
+| `tools/build-icons.py` | рендер PNG-иконок из `assets/icon.svg` |
+| `tests/` | unit-тесты (`unittest`, 53 теста, без сети) |
 
-Диагностические флаги (для разработки и скриншотов):
+### Жизненный цикл и процессы
+
+`main()` сначала разбирает аргументы. Служебные режимы (`--manage-command`,
+`--verify-runtime`, `--install-runtime`, `--exec-dsh`, `--print-crash-dir`)
+выполняются без графического интерфейса; остальные передаются в
+`DesktopApp` (`Gtk.Application`, `HANDLES_COMMAND_LINE`, id
+`ai.deepseek.dsh.Desktop`). Повторный запуск активирует существующее окно,
+переданный URL открывается в нём, а `dsh://open` только фокусирует окно.
+
+`DesktopApp.do_startup()` регистрирует действия меню, tray и обработчики
+`SIGTERM`/`SIGINT`; `do_activate()` создаёт `DesktopWindow`, вызывает
+`start()`, затем `present()`. `do_shutdown()` останавливает сервер, сохраняет
+геометрию и освобождает tray.
+
+`DshServer` запускает `dsh web --host 127.0.0.1 --port <порт> --no-open` в
+отдельной сессии (`setsid`, `PR_SET_PDEATHSIG`), читает stdout, ловит строку
+`dsh web: <URL>`, проверяет loopback-адрес и редактирует секретные query-параметры
+(`token=***`) в журналах, ошибках и crash-отчётах. Остановка — `SIGTERM` с
+ожиданием и затем `SIGKILL`. Режим безопасного запуска использует отдельный
+профиль `dsh-desktop-safe` (`--profile dsh-desktop-safe --from-default-profile
+web`), не трогая `~/.dsh/profiles/web`; `EADDRINUSE` распознаётся отдельно и
+показывается на странице ошибки.
+
+Окно содержит headerbar с меню и `WebKit2.WebView`; нативные страницы загрузки
+и ошибки (журнал, повтор, безопасный профиль, копирование деталей, открытие
+crash-отчёта) отображаются до/вместо веб-интерфейса. При включённом трее
+закрытие окна скрывает его и оставляет сервер работать; реальный выход
+останавливает сервер. Геометрия окна сохраняется в `settings.json`.
+
+### Выбор dsh и встроенный runtime
+
+`resolve_dsh_command()` соблюдает приоритет:
+
+1. `--dsh`;
+2. `DSH_DESKTOP_DSH`;
+3. `settings.dsh_command`;
+4. встроенный runtime (если режим `auto`/`bundled` и runtime валиден);
+5. системные кандидаты: `PATH`, login-shell PATH, `~/.local/bin`, `~/.bun/bin`,
+   `~/.volta/bin`, nvm и npx-кэш.
+
+Каждый кандидат проверяется `--version`; вывод должен содержать версию
+DeepSeek Harness, а `distributed shell`/`dancer's shell` отвергаются. Отвергнутые
+кандидаты попадают в примечания на странице ошибки. `dsh_environment()` строит
+`PATH` так, чтобы выбранный `dsh` и его Node.js были первыми: каталог выбранной
+команды → login-shell PATH → nvm/volta/bun → текущий PATH.
+
+Встроенный runtime лежит в `<каталог приложения>/runtime` (или в
+`DSH_DESKTOP_RUNTIME_DIR`). `dsh_runtime.inspect_runtime()` проверяет:
+
+* `schemaVersion`, `release.version`, `platform` и `arch` текущей системы;
+* что все пути из `files` относительные, без `..`, и указывают на обычные файлы
+  (не симлинки) с ожидаемым размером;
+* при быстрой проверке перед запуском — SHA-256 ключевых файлов (`bin/node`,
+  `bin/dsh`, `package.json` и `lib/bin.js` пакета `dsh`);
+* при полной проверке (`--verify-runtime`, установка) — SHA-256 всех файлов и
+  `payloadDigest` (SHA-256 по отсортированным строкам
+  `path:sha256:bytes\n`).
+
+Режимы задаются в «Настройки…»: `auto` (встроенный при валидности, иначе
+системный), `bundled` (только встроенный; ошибка без запуска повреждённого) и
+`system`. Активный runtime и версия показываются в настройках и «О программе».
+
+Установка/обновление runtime (`dsh_runtime.install_runtime()`, CLI
+`--install-runtime`, меню «Установить runtime из архива…»): источник (каталог или
+`.tar.gz`/`.tar.xz`/`.zip`) распаковывается в staging, полностью проверяется,
+затем `runtime` переименовывается в `runtime.previous`, а staging — в `runtime`;
+при ошибке выполняется откат. В GUI перед установкой сервер останавливается и
+после неё перезапускается. При активном встроенном runtime автоматическая
+проверка npm отключается — обновление идёт только заменой архива.
+
+`tools/build-runtime.py` собирает bundle: копирует совместимый Node.js
+(`^24.22.3 || >=26.13.1`), установленный пакет `@deepseek-ai/dsh` со всеми
+зависимостями, скачивает pnpm 11.28.5 из npm с проверкой integrity, создаёт
+обёртки `bin/node`, `bin/dsh`, `bin/pnpm`, лицензии и `runtime.json`. Python
+primary runtime в bundle не входит.
+
+### Настройки, локаль, тема, трей и WebKit
+
+`Settings` (`~/.config/dsh-desktop/settings.json`, версия 2) хранит путь к `dsh`,
+порт, состояние окна, локаль, расписание обновлений и канал, каталог команды,
+режим runtime, `close_to_tray`; неизвестные поля сохраняются, запись атомарная с
+правами 0600.
+
+Локализация оболочки — словари `STRINGS` (`ru`/`en`) и `tr()`; язык выбирается
+в настройках (`auto`/`ru`/`en`) и применяется после перезапуска. Тема: в
+top-frame WebKit внедряется `THEME_OBSERVER_JS` через `UserContentManager` с
+каналом `dshThemeSource`; он слушает `data-ds-theme-source` и `data-ds-theme` и
+передаёт `light`/`dark`/`system`, после чего GTK переключает
+`gtk-application-prefer-dark-theme` (для `system` читается
+`org.gnome.desktop.interface color-scheme`).
+
+Трей опционален: `load_indicator_module()` ищет GI-модули
+`AyatanaAppIndicator3`/`AppIndicator3`; launcher добавляет в `GI_TYPELIB_PATH`
+пользовательский каталог `~/.local/lib/girepository-1.0`, если он есть. При
+включённом `close_to_tray` и наличии трея окно скрывается, в меню индикатора
+есть «Открыть»/«Выйти»; без AppIndicator настройка недоступна, приложение
+работает как обычно.
+
+Для редактируемых полей обрабатывается сигнал WebKit `context-menu`:
+меню заменяется локализованным (undo/redo через
+`execute_editing_command()`, cut/copy/paste/delete/select-all — штатные
+`ContextMenuAction`). Скачивания обслуживаются через `download-started` и
+`decide-destination`: имя очищается и берётся из ответа/`Content-Disposition`,
+показывается диалог сохранения. Разрешения WebKit ограничены: same-origin
+только аудио с main-frame, видео и остальные запросы отклоняются. Внешние
+`http(s)`-ссылки открываются в системном браузере, переходы на `file:` и
+неизвестные схемы блокируются.
+
+### Обновления
+
+`fetch_latest_dsh_version()` ходит в npm-реестр за dist-tag: `stable` → `latest`,
+`nightly` → `nightly` с запасным `next`. Переключение на `nightly` требует
+подтверждения и предварительной проверки тега; выбор хранится в
+`settings.updates.channel`. Сравнение версий — semver с учётом pre-release.
+Расписание задаётся `interval_seconds`/`max_backoff_seconds`/`jitter` и
+переопределяется `DSH_DESKTOP_UPDATE_CHECK_*`; ошибки классифицируются
+(`network`, `space`, `permission`, `busy`, `missing-command`,
+`version-mismatch`) и повторяются с backoff. Установка запускает выбранный
+пакетный менеджер (`npm`/`bun`/`volta`) после подтверждения, проверяет версию и
+перезапускает сервер; журнал `updates.jsonl` пишет только whitelist-поля и
+ротируется по 1 МБ.
+
+### Команда `dsh` в PATH
+
+`dsh_command_manager.py` устанавливает в каталог из настроек (по умолчанию
+`~/.local/bin`) только управляемый симлинк на launcher приложения; чужой
+`dsh` предварительно сохраняется в backup. Владение подтверждается
+fingerprint и квитанцией `.dsh-desktop-command.json`, операции защищены
+блокировкой; при ошибке выполняется восстановление. `uninstall.sh` удаляет
+управляемый симлинк и возвращает прежнюю команду. GUI-диалог и headless-режим
+`--manage-command inspect|install|repair|remove --expected FP` используют общий
+код. Команда `dsh` из терминала запускает `dsh_desktop.py --exec-dsh`, который
+выбирает runtime по тем же правилам, что и GUI.
+
+### Диагностика и журналы
+
+`app.log` ротируется при 1 МБ; в него пишутся события приложения и вывод
+`dsh web` после редакции секретов. Crash-отчёты — JSON с правами 0600 в
+`~/.local/state/dsh-desktop/crash/` (последние 20), включают версии, окружение,
+хвост журнала и argv без токенов; телеметрия не отправляется. Флаги
+`--snapshot`, `--snapshot-delay`, `--quit-after` и `--print-crash-dir`
+используются для диагностики и скриншотов.
+
+### Мониторинг официальной сборки
+
+`tools/check-official-linux.py` проверяет страницу загрузки
+`deepseek.com/harness`, прямые кандидаты `download.deepseek.com/desktop/
+dsh-latest-linux-*`, feed-каталоги `dsh-desk/feeds/linux-*` и Linux-ассеты
+GitHub-релизов, сохраняет отчёт в
+`~/.local/state/dsh-desktop/official-linux-monitor.json`; код возврата 10 —
+найдена Linux-сборка. `packaging/dsh-official-linux-monitor.{service,timer}`
+запускают проверку 4 раза в день и показывают desktop-уведомление при
+появлении сборки.
+
+### Тестирование
 
 ```sh
-dsh-desktop --snapshot shot.png --snapshot-delay 12 --quit-after 15
+python3 -m py_compile dsh_desktop.py dsh_command_manager.py dsh_runtime.py \
+  tools/build-runtime.py tools/check-official-linux.py
+python3 -m unittest discover -s tests -v
 ```
+
+53 теста покрывают: запуск/URL-валидацию и редакцию токенов, безопасный профиль,
+среду Node/`dsh`, настройки и миграцию v1→v2, локаль, обновления (semver,
+backoff, классификация ошибок, каналы, журнал), менеджер команды, tray-политику,
+контекстное меню, валидацию runtime (размеры, SHA-256, platform/arch, path
+traversal, payloadDigest), атомарную установку и откат, разрешение bundled
+runtime. Сеть в unit-тестах не используется.
 
 ## Разработка
 
 ```sh
-python3 tools/build-icons.py      # пересобрать PNG из assets/icon.svg
-python3 -m py_compile dsh_desktop.py dsh_command_manager.py
+python3 tools/build-icons.py          # пересобрать PNG из assets/icon.svg
+python3 tools/build-runtime.py        # собрать dist/runtime (нужны Node и dsh)
+python3 tools/check-official-linux.py # проверить официальную Linux-сборку
+python3 -m py_compile dsh_desktop.py dsh_command_manager.py dsh_runtime.py \
+  tools/build-runtime.py tools/check-official-linux.py
 python3 -m unittest discover -s tests -v
 ```
 
