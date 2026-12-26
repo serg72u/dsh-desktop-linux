@@ -66,6 +66,46 @@ class UpdateCommandTests(unittest.TestCase):
         self.assertIsNone(argv)
         self.assertTrue(note)
 
+    def test_nvm_prefix_uses_matching_npm_when_gui_path_lacks_nvm(self):
+        import os
+        import stat
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "node-v24.24.0"
+            dsh_package = prefix / "lib" / "node_modules" / "@deepseek-ai" / "dsh"
+            (dsh_package / "lib").mkdir(parents=True)
+            (dsh_package / "lib" / "bin.js").write_text("// entry\n", encoding="utf-8")
+            (prefix / "bin").mkdir()
+            dsh_link = prefix / "bin" / "dsh"
+            dsh_link.symlink_to(dsh_package / "lib" / "bin.js")
+            fake_npm = prefix / "bin" / "npm"
+            fake_npm.write_text(
+                "#!/bin/sh\n"
+                "case \":$PATH:\" in *\":" + str(prefix / "bin") + ":\"*) ;; *) exit 7 ;; esac\n"
+                "if [ \"$1\" = root ] && [ \"$2\" = -g ]; then echo \"" + str(prefix / "lib" / "node_modules") + "\"; exit 0; fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_npm.chmod(fake_npm.stat().st_mode | stat.S_IXUSR)
+            dd.find_tool = lambda name: "/usr/bin/npm"
+            argv, note = dd.build_update_command([str(dsh_link)], "0.3.0-rc.5")
+            self.assertEqual(
+                argv,
+                [str(fake_npm), "install", "-g", "@deepseek-ai/dsh@0.3.0-rc.5"],
+            )
+            self.assertEqual(note, "")
+            self.assertEqual(dd.node_prefix_for_path(str(dsh_link)), prefix)
+
+    def test_update_worker_receives_node_environment(self):
+        # The worker must run npm/bun/volta with the selected dsh's Node in PATH.
+        command = ["/home/u/.nvm/versions/node/v24.24.0/bin/dsh"]
+        env = dd.dsh_environment(command)
+        self.assertEqual(
+            env["PATH"].split(":")[0],
+            "/home/u/.nvm/versions/node/v24.24.0/bin",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

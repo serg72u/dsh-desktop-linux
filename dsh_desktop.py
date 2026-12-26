@@ -1384,6 +1384,19 @@ def find_tool(name: str) -> Optional[str]:
     return None
 
 
+def node_prefix_for_path(path: str) -> Optional[Path]:
+    """Return the Node installation prefix for a path under lib/node_modules."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        resolved = Path(path).expanduser()
+    parts = resolved.parts
+    for index in range(len(parts) - 2):
+        if parts[index] == "lib" and parts[index + 1] == "node_modules":
+            return Path(*parts[:index])
+    return None
+
+
 def npm_global_root(npm: str) -> Optional[Path]:
     """Directory that holds the global node_modules tree of this npm."""
     try:
@@ -1393,6 +1406,7 @@ def npm_global_root(npm: str) -> Optional[Path]:
             text=True,
             timeout=20,
             check=False,
+            env=dsh_environment([npm]),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1423,13 +1437,22 @@ def build_update_command(
         resolved = exe
     parts = resolved.parts
 
+    prefix = node_prefix_for_path(resolved)
+
     if "_npx" in parts and "node_modules" in parts:
         # Running npx for the target version downloads it into a fresh cache
         # directory instead of rewriting the cache the app is running from.
-        npx = find_tool("npx")
-        if npx is None:
-            return None, tr("update_manual_npx")
-        return [npx, "-y", package, "--version"], ""
+        npx_candidates: list[str] = []
+        if prefix is not None:
+            npx_candidates.append(str(prefix / "bin" / "npx"))
+        found_npx = find_tool("npx")
+        if found_npx:
+            npx_candidates.append(found_npx)
+        for npx in npx_candidates:
+            npx_path = Path(npx)
+            if npx_path.is_file() and os.access(npx_path, os.X_OK):
+                return [npx, "-y", package, "--version"], ""
+        return None, tr("update_manual_npx")
 
     if ".bun" in parts:
         bun = find_tool("bun")
@@ -1443,13 +1466,24 @@ def build_update_command(
             return None, tr("update_manual_volta")
         return [volta, "install", package], ""
 
-    npm = find_tool("npm")
-    if npm is None:
+    npm_candidates: list[str] = []
+    if prefix is not None:
+        npm_candidates.append(str(prefix / "bin" / "npm"))
+    found_npm = find_tool("npm")
+    if found_npm and found_npm not in npm_candidates:
+        npm_candidates.append(found_npm)
+    saw_npm = False
+    for npm in npm_candidates:
+        npm_path = Path(npm)
+        if not (npm_path.is_file() and os.access(npm_path, os.X_OK)):
+            continue
+        saw_npm = True
+        global_root = npm_global_root(npm)
+        if global_root is not None and global_root in resolved.parents:
+            return [npm, "install", "-g", package], ""
+    if not saw_npm:
         return None, tr("update_manual_npm")
-    global_root = npm_global_root(npm)
-    if global_root is None or global_root not in resolved.parents:
-        return None, tr("update_manual_custom", path=resolved)
-    return [npm, "install", "-g", package], ""
+    return None, tr("update_manual_custom", path=resolved)
 
 
 def find_updated_npx_command(target_version: str) -> Optional[list[str]]:
@@ -2864,14 +2898,15 @@ class DesktopWindow(Gtk.ApplicationWindow):
             currentVersion=current,
             targetVersion=latest,
         )
+        update_env = dsh_environment(self._update_previous_command or self.app.resolve_command())
         threading.Thread(
             target=self._update_worker,
-            args=(argv, latest),
+            args=(argv, latest, update_env),
             name="dsh-update",
             daemon=True,
         ).start()
 
-    def _update_worker(self, argv: list[str], latest: str) -> None:
+    def _update_worker(self, argv: list[str], latest: str, env: Optional[dict] = None) -> None:
         output = ""
         code = 1
         try:
@@ -2885,6 +2920,7 @@ class DesktopWindow(Gtk.ApplicationWindow):
                 errors="replace",
                 start_new_session=True,
                 preexec_fn=_child_pdeathsig,
+                env=env,
             )
         except OSError as exc:
             GLib.idle_add(self._update_finished, latest, 1, str(exc))
