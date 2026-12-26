@@ -159,13 +159,13 @@ python3 tools/build-runtime.py --output dist/runtime
 При желании можно сразу сделать архив:
 
 ```sh
-python3 tools/build-runtime.py --archive dist/dsh-desktop-runtime-0.3.0-rc.4-linux-x64.tar.gz
+python3 tools/build-runtime.py --archive dist/dsh-desktop-runtime-0.3.0-rc.5-linux-x64.tar.gz
 ```
 
-Текущий собранный комплект: `dsh 0.3.0-rc.4`, Node `24.24.0`, pnpm `11.28.5`,
+Текущий собранный комплект: `dsh 0.3.0-rc.5`, Node `24.24.0`, pnpm `11.28.5`,
 ≈890 МБ (≈44 тыс. файлов). Готовый архив:
-`dist/deepseek-harness-desktop-runtime-0.3.0-rc.4-linux-x64.tar.gz` (272 МБ,
-sha256 в файле `.sha256`). `install.sh` копирует `dist/runtime` в
+`dist/deepseek-harness-desktop-runtime-0.3.0-rc.5-linux-x64.tar.gz` (272 МБ,
+sha256 `97f0266e62238d0bf7dcb955ba71fa6b48618e8bacfb9b31963f19804163023b`). `install.sh` копирует `dist/runtime` в
 `~/.local/share/dsh-desktop/runtime` (или в путь из `DSH_DESKTOP_RUNTIME_SOURCE`).
 
 Проверка и обновление:
