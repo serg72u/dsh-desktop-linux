@@ -1442,16 +1442,13 @@ def build_update_command(
     if "_npx" in parts and "node_modules" in parts:
         # Running npx for the target version downloads it into a fresh cache
         # directory instead of rewriting the cache the app is running from.
-        npx_candidates: list[str] = []
         if prefix is not None:
-            npx_candidates.append(str(prefix / "bin" / "npx"))
+            npx_path = prefix / "bin" / "npx"
+            if npx_path.is_file() and os.access(npx_path, os.X_OK):
+                return [str(npx_path), "-y", package, "--version"], ""
         found_npx = find_tool("npx")
         if found_npx:
-            npx_candidates.append(found_npx)
-        for npx in npx_candidates:
-            npx_path = Path(npx)
-            if npx_path.is_file() and os.access(npx_path, os.X_OK):
-                return [npx, "-y", package, "--version"], ""
+            return [found_npx, "-y", package, "--version"], ""
         return None, tr("update_manual_npx")
 
     if ".bun" in parts:
@@ -1468,15 +1465,14 @@ def build_update_command(
 
     npm_candidates: list[str] = []
     if prefix is not None:
-        npm_candidates.append(str(prefix / "bin" / "npm"))
+        npm_path = prefix / "bin" / "npm"
+        if npm_path.is_file() and os.access(npm_path, os.X_OK):
+            npm_candidates.append(str(npm_path))
     found_npm = find_tool("npm")
     if found_npm and found_npm not in npm_candidates:
         npm_candidates.append(found_npm)
     saw_npm = False
     for npm in npm_candidates:
-        npm_path = Path(npm)
-        if not (npm_path.is_file() and os.access(npm_path, os.X_OK)):
-            continue
         saw_npm = True
         global_root = npm_global_root(npm)
         if global_root is not None and global_root in resolved.parents:

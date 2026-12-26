@@ -36,20 +36,22 @@ class UpdateCommandTests(unittest.TestCase):
         dd.npm_global_root = self._npm_global_root
 
     def test_npx_cache_uses_npx(self):
-        dd.find_tool = lambda name: "/usr/bin/npx"
+        # find_tool already resolved the executable; do not require the path to
+        # exist locally (CI runners have node/npx outside /usr/bin).
+        dd.find_tool = lambda name: "/ci/tools/npx"
         argv, note = dd.build_update_command(
             ["/home/u/.npm/_npx/abc/node_modules/.bin/dsh"], "0.4.0"
         )
-        self.assertEqual(argv, ["/usr/bin/npx", "-y", "@deepseek-ai/dsh@0.4.0", "--version"])
+        self.assertEqual(argv, ["/ci/tools/npx", "-y", "@deepseek-ai/dsh@0.4.0", "--version"])
         self.assertEqual(note, "")
 
     def test_global_npm_install(self):
-        dd.find_tool = lambda name: "/usr/bin/npm"
+        dd.find_tool = lambda name: "/ci/tools/npm"
         dd.npm_global_root = lambda npm: Path("/fake/lib/node_modules")
         argv, note = dd.build_update_command(
             ["/fake/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"], "0.4.0"
         )
-        self.assertEqual(argv, ["/usr/bin/npm", "install", "-g", "@deepseek-ai/dsh@0.4.0"])
+        self.assertEqual(argv, ["/ci/tools/npm", "install", "-g", "@deepseek-ai/dsh@0.4.0"])
         self.assertEqual(note, "")
 
     def test_local_install_is_not_modified(self):
